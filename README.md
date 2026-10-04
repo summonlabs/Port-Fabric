@@ -414,7 +414,7 @@ mutex.
   platforms it reports `UNSUPPORTED`.
 * Port Fabric performs no routing, path computation, traffic engineering, queue
   scheduling, buffer governance or congestion control, and models no operational
-  link condition: those belong to other Fabric OS runtimes.
+  link condition: those belong to other fabric runtimes.
 * Switch-class behaviour is exercised through the synthetic fabric. No physical
   switch, optical, InfiniBand, SmartNIC/DPU or breakout hardware is present on the
   validation host, and no such claim is made.
