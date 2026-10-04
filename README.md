@@ -1,7 +1,6 @@
 # Port Fabric
 
-Port Fabric is the authoritative port-governance runtime of the Distributed Fabric
-Infrastructure ("Fabric OS") stack. It answers one question:
+Port Fabric is the authoritative port-governance runtime for data-center fabric infrastructure. It answers one question:
 
 > What exact fabric port exists on this device generation, how is that port
 > configured, which capabilities and administrative state apply to it, who owns or
