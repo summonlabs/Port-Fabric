@@ -492,6 +492,42 @@ PF_TEST(session_bound_is_enforced_and_released) {
   PF_REQUIRE(server.join().ok());
 }
 
+PF_TEST(a_released_session_slot_admits_the_next_connection) {
+  pf_test::Fixture fixture(portfabric::SyntheticPortClass::Server10G, 1);
+  PortFabricEngine engine(pf_test::engine_config(), &fixture.provider, &fixture.adapter);
+  EngineService service(engine);
+  ServerConfig server_config;
+  server_config.port = 0;
+  server_config.max_sessions = 1;
+  CoordinatorServer server(server_config, service);
+  const Outcome started = server.start();
+  if (!started.ok()) {
+    PF_CHECK_EQ(started.code(), OutcomeCode::TransportFailure);
+    return;
+  }
+  {
+    ClientConfig config;
+    config.port = server.bound_port();
+    config.publisher = PublisherId::from_validated("slot-client-1");
+    config.boot = WorkerBootId::from_validated("slot-boot-1");
+    FabricClient first(config);
+    PF_REQUIRE(first.connect().accepted());
+    first.close();
+  }
+  // The only session has ended, so its slot is free before the next client connects.
+  while (server.active_sessions() != 0) {
+    std::this_thread::yield();
+  }
+  ClientConfig second_config;
+  second_config.port = server.bound_port();
+  second_config.publisher = PublisherId::from_validated("slot-client-2");
+  second_config.boot = WorkerBootId::from_validated("slot-boot-2");
+  FabricClient second(second_config);
+  PF_CHECK(second.connect().accepted());
+  second.close();
+  PF_REQUIRE(server.join().ok());
+}
+
 PF_TEST(server_start_and_stop_are_repeatable) {
   pf_test::Fixture fixture(portfabric::SyntheticPortClass::Server10G, 1);
   PortFabricEngine engine(pf_test::engine_config(), &fixture.provider, &fixture.adapter);

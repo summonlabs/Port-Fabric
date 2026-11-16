@@ -142,7 +142,6 @@ struct CoordinatorServer::Impl {
   /// Serves one session until the peer closes, the runtime stops, or a protocol
   /// violation terminates the session.
   void serve(detail::socket_handle socket) {
-    active_sessions.fetch_add(1);
     total_sessions.fetch_add(1);
     register_session(socket);
     bool hello_seen = false;
@@ -385,11 +384,16 @@ struct CoordinatorServer::Impl {
       }
       {
         std::lock_guard<std::mutex> lock(session_mutex);
-        if (sessions.size() >= config.max_sessions) {
+        // Finished sessions are pruned only at the top of the loop, before accept()
+        // blocks, so the session list still holds sessions that ended while accept()
+        // waited. The bound counts admitted sessions that have not ended: the counter
+        // is raised here, at admission, and lowered when the session ends.
+        if (active_sessions.load() >= config.max_sessions) {
           detail::net_close(socket);
           set_error("the session bound was reached and an inbound connection was refused");
           continue;
         }
+        active_sessions.fetch_add(1);
         Session session;
         session.done = std::make_shared<std::atomic<bool>>(false);
         session.thread = std::thread([this, socket, done = session.done]() {
