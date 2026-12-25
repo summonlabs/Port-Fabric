@@ -329,6 +329,7 @@ test is a defect to diagnose, not something to mask.
 | `pf_test_scale` | 10,000 ports, incremental mutation, bulk profile assignment, ownership invalidation, snapshots, 5,000-port persistence round trip |
 | `pf_test_platform` | real host evidence, bounded file helpers, synthetic capability classes, adapter failure modes, truthful classification |
 | `pf_test_distributed` | framing, malformed frames, integrity checks, message codecs, sessions, session bound, repeatable start/stop, shutdown with a blocked session |
+| `pf_test_contract` | authority during an apply, replay, durable state and control protocol regressions |
 | `pf_test_multiprocess` | real coordinator and agent processes: uncatchable worker death, fencing, old-boot replay rejection, fresh incarnation, durable configuration reconciliation, real coordinator kill and restart with epoch advance |
 
 ---

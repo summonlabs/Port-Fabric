@@ -171,7 +171,7 @@ PF_TEST(adapter_callbacks_run_without_the_state_lock) {
 
   std::atomic<bool> stop{false};
   std::atomic<int> reads{0};
-  std::thread reader([&engine, &fixture, &stop, &reads]() {
+  std::thread reader([&engine, &stop, &reads]() {
     while (!stop.load()) {
       (void)engine.ports_with_lifecycle(PortLifecycle::Configured);
       (void)engine.snapshot();
@@ -179,6 +179,10 @@ PF_TEST(adapter_callbacks_run_without_the_state_lock) {
     }
   });
 
+  // The reads have to overlap the writes, so the first one comes before them.
+  while (reads.load() == 0) {
+    std::this_thread::yield();
+  }
   std::vector<std::thread> writers;
   for (std::uint32_t index = 1; index <= 8; ++index) {
     writers.emplace_back([&engine, &fixture, index]() {
@@ -434,6 +438,9 @@ PF_TEST(concurrent_snapshots_and_mutations_agree) {
       snapshots.fetch_add(1);
     }
   });
+  while (snapshots.load() == 0) {
+    std::this_thread::yield();
+  }
   for (std::uint32_t index = 1; index <= 8; ++index) {
     PF_CHECK(pf_test::administer(engine, fixture.port(index), AdministrativeOp::Disable,
                                  "snap-" + std::to_string(index))

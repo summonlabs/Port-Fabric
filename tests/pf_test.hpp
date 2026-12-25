@@ -96,9 +96,13 @@ inline std::string render_value(const std::string& value) { return value; }
 inline std::string render_value(const char* value) { return value == nullptr ? "<null>" : value; }
 inline std::string render_value(const portfabric::Digest& value) { return value.to_hex(); }
 
-inline int run_all() {
+/// Runs every case, or the one that is named.
+inline int run_all(const char* only = nullptr) {
   int executed = 0;
   for (const Case& test : registry()) {
+    if (only != nullptr && test.name != only) {
+      continue;
+    }
     current_case() = test.name;
     const int before = failure_count();
     try {

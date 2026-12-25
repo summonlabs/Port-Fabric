@@ -207,9 +207,26 @@ bool PortRecord::validate(std::string& error) const {
       error = "the record generation does not match the configuration generation";
       return false;
     }
+  } else if (lifecycle == PortLifecycle::RevalidationRequired &&
+             applied.outcome == AppliedOutcome::OutcomeUnknown) {
+    // The first apply ended without a known outcome: nothing was committed, and the device may
+    // hold a configuration that this runtime never committed.
   } else if (lifecycle != PortLifecycle::Unconfigured && lifecycle != PortLifecycle::Retired &&
              lifecycle != PortLifecycle::Superseded) {
     error = "a live lifecycle state requires a committed configuration";
+    return false;
+  }
+  if (!is_valid(provenance.kind) ||
+      (configuration.has_value() && !is_valid(configuration->provenance.kind))) {
+    error = "the provenance kind is not a legal value";
+    return false;
+  }
+  if (!detail::validate_text(provenance.source, max_name_length, error) ||
+      !detail::validate_text(applied.source, max_name_length, error) ||
+      !detail::validate_text(capability.source, max_name_length, error) ||
+      (configuration.has_value() &&
+       !detail::validate_text(configuration->provenance.source, max_name_length, error))) {
+    error = "source label: " + error;
     return false;
   }
   if (!detail::validate_text(status_reason, max_name_length, error)) {

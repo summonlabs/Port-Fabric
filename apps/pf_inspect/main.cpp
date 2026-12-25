@@ -5,14 +5,19 @@
 // the requested view. Output is deterministic and script friendly: one record
 // per line, no timestamps, no locale dependent formatting.
 
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "portfabric/engine.hpp"
+#include "portfabric/limits.hpp"
 #include "portfabric/persistence.hpp"
 #include "portfabric/platform.hpp"
 #include "portfabric/synthetic.hpp"
@@ -57,6 +62,20 @@ void print_usage() {
       std::string(portfabric::version_string()).c_str());
 }
 
+/// Reads a whole decimal number within bounds. Anything else is refused, never cut to size.
+template <class Number>
+bool parse_number(const std::string& text, std::uint64_t minimum, std::uint64_t maximum,
+                  Number& out) {
+  std::uint64_t value = 0;
+  const auto [end, code] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (text.empty() || code != std::errc{} || end != text.data() + text.size() || value < minimum ||
+      value > maximum) {
+    return false;
+  }
+  out = static_cast<Number>(value);
+  return true;
+}
+
 bool parse_options(int argc, char** argv, Options& options, std::vector<std::string>& rest) {
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -64,7 +83,8 @@ bool parse_options(int argc, char** argv, Options& options, std::vector<std::str
       options.state_path = argv[++index];
     } else if (argument == "--synthetic" && index + 1 < argc) {
       options.synthetic_spec = argv[++index];
-    } else if (argument == "--device" && index + 1 < argc) {
+    } else if (argument == "--device" && index + 1 < argc && rest.empty()) {
+      // Behind a command the option belongs to the command: list-ports filters with it.
       options.device_label = argv[++index];
     } else if (argument == "--help" || argument == "-h") {
       options.help = true;
@@ -86,24 +106,24 @@ portfabric::EngineConfig base_config(const std::string& state_path) {
   return config;
 }
 
-void add_synthetic_fabric(portfabric::SyntheticFabric& fabric, const std::string& spec,
+/// Adds the synthetic device a CLASS:COUNT text describes. Returns false for any other text.
+bool add_synthetic_fabric(portfabric::SyntheticFabric& fabric, const std::string& spec,
                           const std::string& device_label) {
-  std::string class_name = "SPINE_400G";
+  std::string class_name = spec.empty() ? std::string("SPINE_400G") : spec;
   std::uint32_t count = 8;
-  if (!spec.empty()) {
-    const std::size_t separator = spec.find(':');
-    if (separator == std::string::npos) {
-      class_name = spec;
-    } else {
-      class_name = spec.substr(0, separator);
-      const std::string count_text = spec.substr(separator + 1);
-      count = static_cast<std::uint32_t>(std::strtoul(count_text.c_str(), nullptr, 10));
+  const std::size_t separator = spec.find(':');
+  if (separator != std::string::npos) {
+    class_name = spec.substr(0, separator);
+    if (!parse_number(spec.substr(separator + 1), 1, portfabric::max_ports_per_device, count)) {
+      return false;
     }
   }
   portfabric::SyntheticPortClass port_class = portfabric::SyntheticPortClass::Spine400G;
-  (void)portfabric::parse_synthetic_class(class_name, port_class);
-  (void)fabric.add_device(device_label, port_class, count,
-                          portfabric::PortEntityClass::SyntheticPort);
+  return portfabric::parse_synthetic_class(class_name, port_class) &&
+         fabric
+             .add_device(device_label, port_class, count,
+                         portfabric::PortEntityClass::SyntheticPort)
+             .valid();
 }
 
 void print_ports(const std::vector<portfabric::PortId>& ports) {
@@ -130,11 +150,26 @@ int main(int argc, char** argv) {
   const std::string command = arguments.front();
 
   portfabric::SyntheticFabric fabric("inspect-synthetic");
-  add_synthetic_fabric(fabric, options.synthetic_spec, options.device_label);
+  if (!add_synthetic_fabric(fabric, options.synthetic_spec, options.device_label)) {
+    std::fprintf(stderr, "malformed synthetic inventory: %s\n", options.synthetic_spec.c_str());
+    return 2;
+  }
   portfabric::SyntheticCapabilityProvider provider(fabric);
   portfabric::SyntheticAdapter adapter(fabric);
 
   portfabric::EngineConfig config = base_config(options.state_path);
+  if (!options.state_path.empty()) {
+    // The tool looks at whatever fabric and site the container belongs to.
+    portfabric::PersistedState header;
+    if (portfabric::PersistenceStore::load(options.state_path, header).ok()) {
+      if (header.fabric.valid()) {
+        config.fabric = header.fabric;
+      }
+      if (header.site.valid()) {
+        config.site = header.site;
+      }
+    }
+  }
   portfabric::PortFabricEngine engine(config, &provider, &adapter);
   if (!options.state_path.empty()) {
     const portfabric::Outcome loaded = engine.load();
@@ -172,38 +207,58 @@ int main(int argc, char** argv) {
     portfabric::PortProfileId profile;
     bool filter_lifecycle = false;
     bool filter_administrative = false;
+    bool filter_device = false;
+    bool filter_profile = false;
     bool filter_revalidation = false;
     for (std::size_t index = 1; index < arguments.size(); ++index) {
       const std::string& argument = arguments[index];
-      if (argument == "--lifecycle" && index + 1 < arguments.size()) {
-        filter_lifecycle =
-            portfabric::parse_lifecycle(arguments[++index], lifecycle);
-      } else if (argument == "--administrative" && index + 1 < arguments.size()) {
-        filter_administrative =
-            parse_state(arguments[++index], administrative);
-      } else if (argument == "--device" && index + 1 < arguments.size()) {
-        device = portfabric::DeviceId::from_validated(arguments[++index]);
-      } else if (argument == "--profile" && index + 1 < arguments.size()) {
-        profile = portfabric::PortProfileId::from_validated(arguments[++index]);
-      } else if (argument == "--revalidation") {
+      const std::string value = index + 1 < arguments.size() ? arguments[index + 1] : std::string();
+      bool valid = false;
+      if (argument == "--revalidation") {
         filter_revalidation = true;
+        continue;
       }
+      if (argument == "--lifecycle") {
+        valid = filter_lifecycle = portfabric::parse_lifecycle(value, lifecycle);
+      } else if (argument == "--administrative") {
+        valid = filter_administrative = parse_state(value, administrative);
+      } else if (argument == "--device") {
+        device = portfabric::DeviceId::from_validated(value);
+        valid = filter_device = device.valid();
+      } else if (argument == "--profile") {
+        profile = portfabric::PortProfileId::from_validated(value);
+        valid = filter_profile = profile.valid();
+      }
+      if (!valid) {
+        // A filter that is not applied would list ports that were not asked for.
+        std::fprintf(stderr, "malformed filter: %s %s\n", argument.c_str(), value.c_str());
+        return 2;
+      }
+      ++index;
     }
     std::vector<portfabric::PortId> ports;
+    for (const portfabric::PortRecord& record : engine.snapshot().records) {
+      ports.push_back(record.port);
+    }
+    const auto keep = [&ports](const std::vector<portfabric::PortId>& matching) {
+      std::erase_if(ports, [&matching](const portfabric::PortId& port) {
+        return std::find(matching.begin(), matching.end(), port) == matching.end();
+      });
+    };
     if (filter_revalidation) {
-      ports = engine.ports_requiring_revalidation();
-    } else if (filter_lifecycle) {
-      ports = engine.ports_with_lifecycle(lifecycle);
-    } else if (filter_administrative) {
-      ports = engine.ports_with_administrative_state(administrative);
-    } else if (device.valid()) {
-      ports = engine.ports_of_device(device);
-    } else if (profile.valid()) {
-      ports = engine.ports_by_profile(profile);
-    } else {
-      for (const portfabric::PortRecord& record : engine.snapshot().records) {
-        ports.push_back(record.port);
-      }
+      keep(engine.ports_requiring_revalidation());
+    }
+    if (filter_lifecycle) {
+      keep(engine.ports_with_lifecycle(lifecycle));
+    }
+    if (filter_administrative) {
+      keep(engine.ports_with_administrative_state(administrative));
+    }
+    if (filter_device) {
+      keep(engine.ports_of_device(device));
+    }
+    if (filter_profile) {
+      keep(engine.ports_by_profile(profile));
     }
     print_ports(ports);
     return 0;
@@ -342,8 +397,9 @@ int main(int argc, char** argv) {
     }
     portfabric::PortConfiguration candidate = *record->configuration;
     for (std::size_t index = 1; index + 1 < arguments.size(); ++index) {
-      if (arguments[index] != "--set") {
-        continue;
+      if (arguments[index] != "--set" || index + 2 >= arguments.size()) {
+        std::fprintf(stderr, "malformed diff argument: %s\n", arguments[index].c_str());
+        return 2;
       }
       const std::string& assignment = arguments[++index];
       const std::size_t separator = assignment.find('=');
@@ -367,8 +423,9 @@ int main(int argc, char** argv) {
           candidate.lanes = *lanes;
         }
       } else if (key == "mtu") {
-        const auto mtu = portfabric::Mtu::create(
-            static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10)));
+        std::uint32_t bytes = 0;
+        const auto mtu = parse_number(value, 0, UINT32_MAX, bytes) ? portfabric::Mtu::create(bytes)
+                                                                   : std::nullopt;
         if (!mtu.has_value()) {
           std::fprintf(stderr, "malformed mtu: %s\n", value.c_str());
           return 2;

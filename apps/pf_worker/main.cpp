@@ -13,11 +13,14 @@
 // Every meaningful line is "key=value" so the proofs can parse it.
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #include "portfabric/client.hpp"
@@ -62,12 +65,29 @@ void print_usage() {
       std::string(portfabric::version_string()).c_str());
 }
 
+/// Reads a whole decimal number within bounds. Anything else is refused, never cut to size.
+template <class Number>
+bool parse_number(const std::string& text, std::uint64_t minimum, std::uint64_t maximum,
+                  Number& out) {
+  std::uint64_t value = 0;
+  const auto [end, code] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (text.empty() || code != std::errc{} || end != text.data() + text.size() || value < minimum ||
+      value > maximum) {
+    return false;
+  }
+  out = static_cast<Number>(value);
+  return true;
+}
+
 bool parse(int argc, char** argv, Options& options) {
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
+    bool complete = true;
     auto next = [&](std::string& target) {
       if (index + 1 < argc) {
         target = argv[++index];
+      } else {
+        complete = false;
       }
     };
     if (argument == "--address") {
@@ -75,7 +95,7 @@ bool parse(int argc, char** argv, Options& options) {
     } else if (argument == "--port-number") {
       std::string value;
       next(value);
-      options.port_number = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
+      complete = complete && parse_number(value, 1, 65535, options.port_number);
     } else if (argument == "--publisher") {
       next(options.publisher);
     } else if (argument == "--boot") {
@@ -103,11 +123,11 @@ bool parse(int argc, char** argv, Options& options) {
     } else if (argument == "--mtu") {
       std::string value;
       next(value);
-      options.mtu = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+      complete = complete && parse_number(value, 0, UINT32_MAX, options.mtu);
     } else if (argument == "--generation") {
       std::string value;
       next(value);
-      options.config_generation = std::strtoull(value.c_str(), nullptr, 10);
+      complete = complete && parse_number(value, 0, UINT64_MAX, options.config_generation);
     } else if (argument == "--help" || argument == "-h") {
       print_usage();
       return false;
@@ -115,9 +135,22 @@ bool parse(int argc, char** argv, Options& options) {
       std::fprintf(stderr, "unknown option: %s\n", argument.c_str());
       return false;
     }
+    if (!complete) {
+      std::fprintf(stderr, "the option %s lacks a usable value\n", argument.c_str());
+      return false;
+    }
   }
   if (options.port.empty()) {
     std::fprintf(stderr, "--fabric-port <canonical port identity> is required\n");
+    return false;
+  }
+  if (options.mode != "agent" && options.mode != "replay") {
+    std::fprintf(stderr, "unknown mode: %s\n", options.mode.c_str());
+    return false;
+  }
+  if (portfabric::PortOwnerKind kind = portfabric::PortOwnerKind::Unknown;
+      !portfabric::parse_owner_kind(options.owner_kind, kind)) {
+    std::fprintf(stderr, "unknown owner kind: %s\n", options.owner_kind.c_str());
     return false;
   }
   return true;

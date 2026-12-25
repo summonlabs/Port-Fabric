@@ -16,7 +16,7 @@ using namespace portfabric;
 namespace {
 
 struct Rng {
-  explicit Rng(std::uint64_t seed) : engine(seed), seed(seed) {}
+  explicit Rng(std::uint64_t initial) : engine(initial), seed(initial) {}
   std::mt19937_64 engine;
   std::uint64_t seed;
   std::uint32_t next(std::uint32_t bound) { return static_cast<std::uint32_t>(engine() % bound); }

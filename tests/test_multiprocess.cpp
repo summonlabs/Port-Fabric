@@ -10,6 +10,7 @@
 // UNSUPPORTED rather than being emulated in memory.
 
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,6 +26,9 @@
 #endif
 #ifndef PF_WORKER_EXE
 #define PF_WORKER_EXE "pf-worker"
+#endif
+#ifndef PF_INSPECT_EXE
+#define PF_INSPECT_EXE "pf-inspect"
 #endif
 
 using namespace portfabric;
@@ -182,6 +186,28 @@ bool stop_agent(pf_process::ChildProcess& process, const std::string& stop_path)
   }
   (void)remove_file(stop_path);
   return exit_code == 0;
+}
+
+/// Runs a program that is expected to end by itself. One that reports readiness instead is
+/// stopped, and its exit code says so.
+unsigned long run_to_end(const std::string& command, std::string& output) {
+  constexpr unsigned long kKeptRunning = 9999;
+  output.clear();
+  std::string error;
+  pf_process::ChildProcess process = pf_process::spawn(command, error);
+  PF_REQUIRE(process.valid());
+  std::string line;
+  bool ready = false;
+  while (!ready && pf_process::read_line(process, line, error)) {
+    output.append(line).append("\n");
+    ready = line == "ready=true";
+  }
+  if (ready) {
+    pf_process::terminate(process);
+  }
+  unsigned long exit_code = 0;
+  PF_REQUIRE(pf_process::wait(process, exit_code, error));
+  return ready ? kKeptRunning : exit_code;
 }
 
 /// Binds a canonical port identity over the control protocol.
@@ -450,5 +476,63 @@ PF_TEST(repeated_coordinator_start_stop_leaves_no_orphans) {
     client->close();
     PF_CHECK(stop_coordinator(coordinator));
   }
+  (void)remove_file(state_path);
+}
+
+PF_TEST(programs_refuse_values_they_cannot_use) {
+  if (!pf_process::available()) {
+    std::printf("  real process proofs are UNSUPPORTED on this platform\n");
+    return;
+  }
+  const std::string coordinator = quote(PF_COORDINATOR_EXE);
+  const std::string worker = quote(PF_WORKER_EXE) + " --fabric-port p --port-number 1";
+  std::string output;
+  for (const std::string& command :
+       {coordinator + " --port 70000", coordinator + " --port abc", coordinator + " --epoch",
+        coordinator + " --synthetic NO_SUCH_CLASS:4", coordinator + " --synthetic SPINE_400G:0",
+        coordinator + " --fabric \"not an identity\"", worker + " --port-number 65537",
+        worker + " --owner-kind NOBODY", worker + " --mode other"}) {
+    const unsigned long exit_code = run_to_end(command, output);
+    if (!PF_CHECK(exit_code == 2)) {
+      std::printf("  %s -> %lu\n", command.c_str(), exit_code);
+    }
+  }
+}
+
+PF_TEST(a_state_that_cannot_be_read_stops_the_coordinator) {
+  if (!pf_process::available()) {
+    std::printf("  real process proofs are UNSUPPORTED on this platform\n");
+    return;
+  }
+  const std::string path = pf_test::scratch_path("unreadable.pfstate");
+  std::error_code error;
+  std::filesystem::create_directory(path, error);
+  PF_REQUIRE(!error);
+  std::string output;
+  PF_CHECK(run_to_end(quote(PF_COORDINATOR_EXE) + " --state " + quote(path), output) == 1);
+  std::filesystem::remove_all(path, error);
+}
+
+PF_TEST(the_inspector_reads_the_state_of_a_coordinator) {
+  if (!pf_process::available()) {
+    std::printf("  real process proofs are UNSUPPORTED on this platform\n");
+    return;
+  }
+  const std::string state_path = pf_test::scratch_path("inspect.pfstate");
+  Coordinator coordinator;
+  PF_REQUIRE(start_coordinator(coordinator, state_path, "inspect"));
+  std::unique_ptr<FabricClient> client;
+  PF_REQUIRE(connect_client(coordinator, "operator", "operator-boot", client));
+  PF_CHECK(bind_port_over_wire(*client, PortId::from_validated("syn-coordinator-device-p01"), "b"));
+  client->close();
+  PF_CHECK(stop_coordinator(coordinator));
+  const std::string inspect = quote(PF_INSPECT_EXE) + " --state " + quote(state_path);
+  std::string output;
+  PF_CHECK(run_to_end(inspect + " list-ports", output) == 0);
+  PF_CHECK_EQ(output, std::string("syn-coordinator-device-p01\ntotal=1\n"));
+  // A filter that matches nothing lists nothing, and one that means nothing is refused.
+  PF_CHECK(run_to_end(inspect + " list-ports --device no-such-device", output) == 0);
+  PF_CHECK_EQ(output, std::string("total=0\n"));
+  PF_CHECK(run_to_end(inspect + " list-ports --lifecycle NONSENSE", output) == 2);
   (void)remove_file(state_path);
 }

@@ -129,28 +129,28 @@ Outcome Outcome::success() { return Outcome{}; }
 
 Outcome Outcome::success(std::string message) {
   Outcome result;
-  result.message_ = std::move(message);
+  result.with_message(std::move(message));
   return result;
 }
 
 Outcome Outcome::idempotent(std::string message) {
   Outcome result;
   result.code_ = OutcomeCode::Idempotent;
-  result.message_ = std::move(message);
+  result.with_message(std::move(message));
   return result;
 }
 
 Outcome Outcome::current(std::string message) {
   Outcome result;
   result.code_ = OutcomeCode::AlreadyCurrent;
-  result.message_ = std::move(message);
+  result.with_message(std::move(message));
   return result;
 }
 
 Outcome Outcome::failure(OutcomeCode code, std::string message) {
   Outcome result;
   result.code_ = code;
-  result.message_ = std::move(message);
+  result.with_message(std::move(message));
   return result;
 }
 

@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
+#include <string>
+#include <utility>
 
 #include "codec.hpp"
 #include "portfabric/platform.hpp"
@@ -215,17 +218,16 @@ Outcome decode_persisted_state(std::string_view bytes, PersistedState& out) {
   }
   out.records.clear();
   out.records.reserve(count);
+  std::set<std::string> known_ports;
   for (std::uint32_t index = 0; index < count; ++index) {
     PortRecord record;
     if (!detail::read_record(reader, record)) {
       return Outcome::failure(OutcomeCode::PersistenceCorruption,
                               "a port record could not be decoded");
     }
-    for (const PortRecord& existing : out.records) {
-      if (existing.port == record.port) {
-        return Outcome::failure(OutcomeCode::DuplicateRecord,
-                                "the container carries a duplicate port identity");
-      }
+    if (!known_ports.insert(record.port.value()).second) {
+      return Outcome::failure(OutcomeCode::DuplicateRecord,
+                              "the container carries a duplicate port identity");
     }
     out.records.push_back(std::move(record));
   }
@@ -236,17 +238,16 @@ Outcome decode_persisted_state(std::string_view bytes, PersistedState& out) {
   }
   out.profiles.clear();
   out.profiles.reserve(count);
+  std::set<std::pair<std::string, std::uint64_t>> known_profiles;
   for (std::uint32_t index = 0; index < count; ++index) {
     PortProfile profile;
     if (!detail::read_profile(reader, profile)) {
       return Outcome::failure(OutcomeCode::PersistenceCorruption,
                               "a profile record could not be decoded");
     }
-    for (const PortProfile& existing : out.profiles) {
-      if (existing.id == profile.id && existing.generation == profile.generation) {
-        return Outcome::failure(OutcomeCode::DuplicateRecord,
-                                "the container carries a duplicate profile generation");
-      }
+    if (!known_profiles.insert({profile.id.value(), profile.generation.value()}).second) {
+      return Outcome::failure(OutcomeCode::DuplicateRecord,
+                              "the container carries a duplicate profile generation");
     }
     out.profiles.push_back(std::move(profile));
   }
@@ -257,17 +258,16 @@ Outcome decode_persisted_state(std::string_view bytes, PersistedState& out) {
   }
   out.devices.clear();
   out.devices.reserve(count);
+  std::set<std::string> known_devices;
   for (std::uint32_t index = 0; index < count; ++index) {
     DeviceBinding device;
     if (!detail::read_device(reader, device)) {
       return Outcome::failure(OutcomeCode::PersistenceCorruption,
                               "a device binding could not be decoded");
     }
-    for (const DeviceBinding& existing : out.devices) {
-      if (existing.device == device.device) {
-        return Outcome::failure(OutcomeCode::DuplicateRecord,
-                                "the container carries a duplicate device binding");
-      }
+    if (!known_devices.insert(device.device.value()).second) {
+      return Outcome::failure(OutcomeCode::DuplicateRecord,
+                              "the container carries a duplicate device binding");
     }
     out.devices.push_back(std::move(device));
   }
@@ -278,17 +278,16 @@ Outcome decode_persisted_state(std::string_view bytes, PersistedState& out) {
   }
   out.publishers.clear();
   out.publishers.reserve(count);
+  std::set<std::pair<std::string, std::string>> known_incarnations;
   for (std::uint32_t index = 0; index < count; ++index) {
     PublisherRecord publisher;
     if (!detail::read_publisher(reader, publisher)) {
       return Outcome::failure(OutcomeCode::PersistenceCorruption,
                               "a publisher record could not be decoded");
     }
-    for (const PublisherRecord& existing : out.publishers) {
-      if (existing.publisher == publisher.publisher && existing.boot == publisher.boot) {
-        return Outcome::failure(OutcomeCode::DuplicateRecord,
-                                "the container carries a duplicate publisher incarnation");
-      }
+    if (!known_incarnations.insert({publisher.publisher.value(), publisher.boot.value()}).second) {
+      return Outcome::failure(OutcomeCode::DuplicateRecord,
+                              "the container carries a duplicate publisher incarnation");
     }
     out.publishers.push_back(std::move(publisher));
   }

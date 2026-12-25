@@ -106,6 +106,10 @@ struct PF_EXPORT PortBindingRequest {
   std::string provenance_source;
   CoordinatorEpoch epoch;
   MutationAttemptId attempt;
+  /// Process incarnation that asks for the binding. Checked like the authority of any other
+  /// mutation. Both stay empty when the owner of the runtime binds the port itself.
+  PublisherId publisher;
+  WorkerBootId boot;
 };
 
 /// Common envelope of every mutation.

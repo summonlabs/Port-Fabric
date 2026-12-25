@@ -175,6 +175,13 @@ if(PF_ENABLE_ASAN)
   endif()
 endif()
 
+if(MSVC AND BUILD_SHARED_LIBS)
+  # The public types hold standard library members, which MSVC refuses to export one class at a
+  # time (C4251). The whole library is exported instead.
+  set_target_properties(PortFabric PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  target_compile_definitions(PortFabric PUBLIC PF_STATIC_DEFINE)
+endif()
+
 set_target_properties(PortFabric PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}

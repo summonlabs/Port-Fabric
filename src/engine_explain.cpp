@@ -10,6 +10,7 @@ Explanation PortFabricEngine::explain(const PortId& port) const {
   EngineGeneration current_generation;
   CoordinatorEpoch current_epoch;
   TopologyGeneration current_topology;
+  DeviceGeneration current_device;
   {
     std::shared_lock<std::shared_mutex> lock(impl_->records_mutex);
     const auto found = impl_->records.find(port);
@@ -22,6 +23,12 @@ Explanation PortFabricEngine::explain(const PortId& port) const {
     std::lock_guard<std::mutex> lock(impl_->authority_mutex);
     current_epoch = impl_->epoch;
     current_topology = impl_->topology;
+    if (record_copy.has_value()) {
+      const auto device = impl_->devices.find(record_copy->parent_device);
+      if (device != impl_->devices.end()) {
+        current_device = device->second.generation;
+      }
+    }
   }
   if (!record_copy.has_value()) {
     explanation.accepted = false;
@@ -71,11 +78,11 @@ Explanation PortFabricEngine::explain(const PortId& port) const {
     if (configuration.profile.bound) {
       explanation.add(ExplanationCode::ProfileBound, configuration.profile.to_string());
     }
-    if (configuration.device_generation != record.generations.device) {
+    if (configuration.device_generation != current_device) {
       explanation.add(ExplanationCode::DeviceGenerationAdvanced,
                       "the committed configuration is bound to device generation " +
                           configuration.device_generation.to_string() + " while the runtime "
-                          "records generation " + record.generations.device.to_string());
+                          "records generation " + current_device.to_string());
     }
     if (configuration.topology_generation != current_topology) {
       explanation.add(ExplanationCode::TopologyGenerationAdvanced,
@@ -153,6 +160,8 @@ ConfigurationDiff PortFabricEngine::diff(const PortId& port,
 Snapshot PortFabricEngine::snapshot() const {
   Snapshot snapshot_value;
   {
+    // Records, epoch and topology belong together.
+    std::lock_guard<std::mutex> authority_lock(impl_->authority_mutex);
     std::shared_lock<std::shared_mutex> lock(impl_->records_mutex);
     snapshot_value.records.reserve(impl_->records.size());
     for (const auto& [port, record] : impl_->records) {
@@ -160,9 +169,6 @@ Snapshot PortFabricEngine::snapshot() const {
       snapshot_value.records.push_back(record);
     }
     snapshot_value.generation = impl_->generation;
-  }
-  {
-    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
     snapshot_value.epoch = impl_->epoch;
     snapshot_value.topology = impl_->topology;
   }
@@ -178,15 +184,14 @@ Snapshot PortFabricEngine::snapshot_of(const PortId& port) const {
   Snapshot snapshot_value;
   std::optional<PortRecord> record_copy;
   {
+    // Records, epoch and topology belong together.
+    std::lock_guard<std::mutex> authority_lock(impl_->authority_mutex);
     std::shared_lock<std::shared_mutex> lock(impl_->records_mutex);
     const auto found = impl_->records.find(port);
     if (found != impl_->records.end()) {
       record_copy = found->second;
     }
     snapshot_value.generation = impl_->generation;
-  }
-  {
-    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
     snapshot_value.epoch = impl_->epoch;
     snapshot_value.topology = impl_->topology;
   }

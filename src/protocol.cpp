@@ -32,6 +32,9 @@ bool read_outcome(ByteReader& reader, Outcome& outcome) {
   if (!reader.u8(code)) {
     return false;
   }
+  if (code > static_cast<std::uint8_t>(OutcomeCode::ShuttingDown)) {
+    return false;
+  }
   outcome = Outcome::failure(static_cast<OutcomeCode>(code), std::string());
   std::string message;
   if (!reader.text(max_description_length, message)) {
@@ -393,6 +396,10 @@ Outcome decode_hello_ack(std::string_view bytes, HelloAckMessage& out) {
                             "the hello acknowledgement is malformed");
   }
   out.epoch = CoordinatorEpoch::from_value(epoch);
+  if (!reader.exhausted()) {
+    return Outcome::failure(OutcomeCode::TransportFailure,
+                            "the hello acknowledgement carries trailing bytes");
+  }
   return Outcome::success("decoded");
 }
 
@@ -418,6 +425,10 @@ Outcome decode_register_publisher(std::string_view bytes, RegisterPublisherMessa
                             "the publisher registration is malformed");
   }
   out.epoch = CoordinatorEpoch::from_value(epoch);
+  if (!reader.exhausted()) {
+    return Outcome::failure(OutcomeCode::TransportFailure,
+                            "the publisher registration carries trailing bytes");
+  }
   return Outcome::success("decoded");
 }
 
@@ -439,6 +450,10 @@ Outcome decode_fence(std::string_view bytes, FenceMessage& out) {
       !detail::read_strong_id(reader, out.boot) ||
       !reader.text(max_description_length, out.detail)) {
     return Outcome::failure(OutcomeCode::TransportFailure, "the fence message is malformed");
+  }
+  if (!reader.exhausted()) {
+    return Outcome::failure(OutcomeCode::TransportFailure,
+                            "the fence message carries trailing bytes");
   }
   return Outcome::success("decoded");
 }
@@ -590,6 +605,10 @@ Outcome decode_query(std::string_view bytes, QueryMessage& out) {
   }
   out.lifecycle = static_cast<PortLifecycle>(lifecycle);
   out.administrative = static_cast<AdministrativeState>(administrative);
+  if (!reader.exhausted()) {
+    return Outcome::failure(OutcomeCode::TransportFailure,
+                            "the query message carries trailing bytes");
+  }
   return Outcome::success("decoded");
 }
 
@@ -747,6 +766,10 @@ Outcome decode_outcome(std::string_view bytes, Outcome& out) {
   ByteReader reader(bytes);
   if (!read_outcome(reader, out)) {
     return Outcome::failure(OutcomeCode::TransportFailure, "the outcome is malformed");
+  }
+  if (!reader.exhausted()) {
+    return Outcome::failure(OutcomeCode::TransportFailure,
+                            "the outcome carries trailing bytes");
   }
   return Outcome::success("decoded");
 }

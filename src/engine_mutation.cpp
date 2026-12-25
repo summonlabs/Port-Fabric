@@ -60,6 +60,34 @@ void capture_expected(const PortRecord& record, MutationPlan& plan) {
   plan.expected.last_attempt = record.last_mutation.attempt;
 }
 
+/// The turn to change the device of one port, given back at the end of the mutation.
+struct ApplyTurn {
+  EngineImpl& impl;
+  const PortId& port;
+  bool taken = false;
+
+  ApplyTurn(EngineImpl& engine, const PortId& target) : impl(engine), port(target) {}
+  ~ApplyTurn() {
+    if (taken) {
+      impl.end_apply(port);
+    }
+  }
+  ApplyTurn(const ApplyTurn&) = delete;
+  ApplyTurn& operator=(const ApplyTurn&) = delete;
+};
+
+/// Records what the new configuration generation is bound to.
+void bind_context(const MutationBuildInput& input, PortRecord& next) {
+  if (input.parent_device_generation.has_value()) {
+    next.generations.device = *input.parent_device_generation;
+  }
+  next.generations.topology = input.topology;
+  if (!next.capability.present && input.capability.present) {
+    next.capability = input.capability;
+    next.generations.capability = input.capability.generation;
+  }
+}
+
 void advance_lifecycle_generation(PortRecord& record) {
   record.generations.lifecycle = record.generations.lifecycle.valid()
                                      ? record.generations.lifecycle.next()
@@ -200,6 +228,7 @@ void build_configure(const MutationBuildInput& input, const ConfigureRequest& re
   plan.next = current;
   plan.next.configuration = configuration;
   plan.next.lifecycle = PortLifecycle::Configured;
+  bind_context(input, plan.next);
   advance_configuration_generation(plan.next);
   advance_administrative_generation(plan.next);
   advance_lifecycle_generation(plan.next);
@@ -284,6 +313,7 @@ void build_reconfigure(const MutationBuildInput& input, const ReconfigureRequest
   }
   capture_expected(current, plan);
   plan.next = current;
+  bind_context(input, plan.next);
   advance_configuration_generation(plan.next);
   configuration.generation = plan.next.generations.configuration;
   plan.next.configuration = configuration;
@@ -409,6 +439,7 @@ void build_assign_profile(const MutationBuildInput& input, const ProfileRequest&
   }
   capture_expected(current, plan);
   plan.next = current;
+  bind_context(input, plan.next);
   advance_configuration_generation(plan.next);
   configuration.generation = plan.next.generations.configuration;
   plan.next.configuration = configuration;
@@ -465,10 +496,16 @@ void build_bind_capabilities(const MutationBuildInput& input, const CapabilityRe
   plan.next = current;
   plan.next.capability = binding;
   plan.next.generations.capability = binding.generation;
-  plan.next.generations.evidence = binding.evidence_generation;
+  // The evidence counter of the port never moves back, whatever counter the evidence has.
+  if (plan.next.generations.evidence < binding.evidence_generation) {
+    plan.next.generations.evidence = binding.evidence_generation;
+  } else {
+    advance_evidence_generation(plan.next);
+  }
   plan.next.status_reason = "CAPABILITY_BOUND";
   plan.next.status_detail.clear();
-  if (plan.next.configuration.has_value()) {
+  // A port that is already fenced stays fenced for the reason it was fenced for.
+  if (plan.next.configuration.has_value() && is_live(current.lifecycle)) {
     const CapabilityValidation validation =
         validate_against_capabilities(*plan.next.configuration, binding);
     if (!validation.accepted) {
@@ -480,8 +517,6 @@ void build_bind_capabilities(const MutationBuildInput& input, const CapabilityRe
       plan.next.status_reason = "CAPABILITY_INVALIDATED";
       plan.next.status_detail = validation.reason + ": " + validation.detail;
       advance_lifecycle_generation(plan.next);
-    } else {
-      plan.next.drift = DriftState::Unknown;
     }
   }
 }
@@ -489,6 +524,25 @@ void build_bind_capabilities(const MutationBuildInput& input, const CapabilityRe
 void build_reconcile(const MutationBuildInput& input, const ReconcileRequest& request,
                      MutationPlan& plan) {
   const PortRecord& current = input.current;
+  const bool device_replaced = input.parent_device_generation.has_value() &&
+                               *input.parent_device_generation != current.generations.device;
+  if (!current.configuration.has_value() &&
+      (current.lifecycle == PortLifecycle::RevalidationRequired ||
+       (current.lifecycle == PortLifecycle::Unconfigured && device_replaced))) {
+    // Nothing was committed, but the outcome of the first apply was never known or the device
+    // was replaced. Reconciling makes the port configurable again; the next apply replaces
+    // whatever the device holds.
+    capture_expected(current, plan);
+    plan.next = current;
+    bind_context(input, plan.next);
+    plan.next.lifecycle = PortLifecycle::Unconfigured;
+    advance_lifecycle_generation(plan.next);
+    plan.next.drift = DriftState::Unknown;
+    plan.next.applied = AppliedEvidence{};
+    plan.next.status_reason = "RECONCILED";
+    plan.next.status_detail = request.detail;
+    return;
+  }
   if (!current.configuration.has_value()) {
     reject(plan, OutcomeCode::InvalidLifecycleTransition,
            "there is no configuration generation to reconcile",
@@ -539,6 +593,7 @@ void build_reconcile(const MutationBuildInput& input, const ReconcileRequest& re
   }
   capture_expected(current, plan);
   plan.next = current;
+  bind_context(input, plan.next);
   advance_configuration_generation(plan.next);
   configuration.generation = plan.next.generations.configuration;
   configuration.evidence_generation = plan.next.generations.evidence;
@@ -692,6 +747,12 @@ void build_applied_evidence(const MutationBuildInput& input, const EvidenceReque
            ExplanationCode::RejectedMalformedRequest);
     return;
   }
+  if (evidence.verified != (evidence.outcome == AppliedOutcome::Verified)) {
+    reject(plan, OutcomeCode::MalformedRequest,
+           "only a VERIFIED outcome is confirmed by a readback",
+           ExplanationCode::RejectedMalformedRequest);
+    return;
+  }
   if (!current.configuration.has_value()) {
     reject(plan, OutcomeCode::InvalidLifecycleTransition,
            "applied evidence requires a committed configuration generation",
@@ -746,6 +807,12 @@ void build_drift(const MutationBuildInput& input, const DriftRequest& request, M
            ExplanationCode::RejectedMalformedRequest);
     return;
   }
+  if (request.observed == DriftState::InSync && !current.configuration.has_value()) {
+    reject(plan, OutcomeCode::InvalidLifecycleTransition,
+           "a device cannot match a configuration that was never committed",
+           ExplanationCode::RejectedInvalidLifecycleTransition);
+    return;
+  }
   if (current.drift == request.observed) {
     reject(plan, OutcomeCode::AlreadyCurrent, "the observed drift state is already recorded",
            ExplanationCode::AlreadyCurrent);
@@ -772,7 +839,18 @@ void build_drift(const MutationBuildInput& input, const DriftRequest& request, M
     }
   }
   if (request.observed == DriftState::InSync) {
+    // The device was read and matches: that is a verified application of this generation.
+    advance_evidence_generation(plan.next);
+    plan.next.applied.outcome = AppliedOutcome::Verified;
     plan.next.applied.verified = true;
+    plan.next.applied.generation = plan.next.generations.configuration;
+    plan.next.applied.evidence_generation = plan.next.generations.evidence;
+  } else if (plan.next.applied.verified) {
+    // Whatever was verified before, the device was observed differently since.
+    advance_evidence_generation(plan.next);
+    plan.next.applied.outcome = AppliedOutcome::Applied;
+    plan.next.applied.verified = false;
+    plan.next.applied.evidence_generation = plan.next.generations.evidence;
   }
 }
 
@@ -807,6 +885,22 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
     result.explanation.add(ExplanationCode::RejectedMalformedRequest, "authority context");
     return result;
   }
+  if (!is_valid(envelope.provenance_kind)) {
+    result.outcome = Outcome::failure(OutcomeCode::MalformedRequest,
+                                      "the provenance kind is not a legal value");
+    result.explanation.accepted = false;
+    result.explanation.outcome = result.outcome.code();
+    result.explanation.add(ExplanationCode::RejectedMalformedRequest, "provenance kind");
+    return result;
+  }
+  if (std::string text_error;
+      !detail::validate_text(envelope.provenance_source, max_name_length, text_error)) {
+    result.outcome = Outcome::failure(OutcomeCode::InvalidText, "provenance source: " + text_error);
+    result.explanation.accepted = false;
+    result.explanation.outcome = result.outcome.code();
+    result.explanation.add(ExplanationCode::RejectedMalformedRequest, "provenance source");
+    return result;
+  }
   const Outcome authority = impl.check_authority(envelope.authority);
   if (!authority.ok()) {
     result.outcome = authority;
@@ -819,6 +913,7 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
 
   const Digest payload_digest = digest_bytes(payload);
   PortRecord snapshot;
+  std::optional<LastMutationRecord> known_attempt;
   CapabilityBinding capability;
   std::optional<DeviceGeneration> device_generation;
   bool needs_configuration_expectation = false;
@@ -835,7 +930,24 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
       return result;
     }
     snapshot = found->second;
+    if (const LastMutationRecord* known = impl.find_attempt(snapshot, envelope.authority.attempt);
+        known != nullptr) {
+      known_attempt = *known;
+    }
   }
+  // An earlier change may be in force without being durable. Reporting it again as committed
+  // is only right once it is.
+  const auto settled = [&impl](MutationResult accepted) {
+    if (const Outcome durable = impl.repair_durability(); !durable.ok()) {
+      accepted.outcome = Outcome::failure(
+          OutcomeCode::PersistenceIoFailure,
+          "the mutation was committed in memory but durable state could not be written");
+      accepted.outcome.with("persistence", durable.to_string());
+      accepted.explanation.accepted = false;
+      accepted.explanation.outcome = accepted.outcome.code();
+    }
+    return accepted;
+  };
 
   if (snapshot.lifecycle == PortLifecycle::Retired && kind != PortMutationKind::Retire) {
     result.outcome = Outcome::failure(OutcomeCode::PortRetired,
@@ -861,9 +973,8 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
     return result;
   }
 
-  if (snapshot.last_mutation.valid() &&
-      snapshot.last_mutation.attempt == envelope.authority.attempt) {
-    if (snapshot.last_mutation.payload_digest == payload_digest_of(payload_digest)) {
+  if (known_attempt.has_value()) {
+    if (known_attempt->payload_digest == payload_digest_of(payload_digest)) {
       result.outcome = Outcome::idempotent(
           "the exact mutation attempt with an identical payload is already committed");
       result.lifecycle = snapshot.lifecycle;
@@ -877,7 +988,7 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
                              "attempt " + envelope.authority.attempt.to_string() +
                                  " already committed generation " +
                                  snapshot.generations.configuration.to_string());
-      return result;
+      return settled(std::move(result));
     }
     result.outcome = Outcome::failure(
         OutcomeCode::ConflictDetected,
@@ -957,6 +1068,16 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
   const bool ownership_exempt = kind == PortMutationKind::ClaimOwnership;
   if (impl.config.require_ownership && !ownership_exempt) {
     if (!snapshot.ownership.has_value()) {
+      if (envelope.authority.ownership.valid()) {
+        result.outcome = Outcome::failure(OutcomeCode::StaleOwnershipGeneration,
+                                          "the request expects an ownership that has ended");
+        result.explanation.accepted = false;
+        result.explanation.outcome = result.outcome.code();
+        result.explanation.add(ExplanationCode::RejectedStaleOwnershipGeneration,
+                               "expected " + envelope.authority.ownership.to_string() +
+                                   " observed none");
+        return result;
+      }
       if (snapshot.configuration.has_value()) {
         result.outcome = Outcome::failure(OutcomeCode::UnauthorizedOwner,
                                           "the port has no owner and therefore no mutation "
@@ -1033,20 +1154,23 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
   const bool reconcile_kind = kind == PortMutationKind::Reconcile ||
                               kind == PortMutationKind::Supersede ||
                               kind == PortMutationKind::Retire ||
+                              kind == PortMutationKind::ClaimOwnership ||
+                              kind == PortMutationKind::TransferOwnership ||
+                              kind == PortMutationKind::ReleaseOwnership ||
                               kind == PortMutationKind::BindPort;
+  if (envelope.authority.expected_device.valid() && device_generation.has_value() &&
+      envelope.authority.expected_device != *device_generation) {
+    result.outcome = Outcome::failure(OutcomeCode::StaleDeviceGeneration,
+                                      "the request expects a device generation that was replaced");
+    result.outcome.with("expected", envelope.authority.expected_device.to_string())
+        .with("current", device_generation->to_string());
+    result.explanation.accepted = false;
+    result.explanation.outcome = result.outcome.code();
+    result.explanation.add(ExplanationCode::RejectedStaleDeviceGeneration,
+                           result.outcome.message());
+    return result;
+  }
   if (!reconcile_kind && device_generation.has_value()) {
-    if (envelope.authority.expected_device.valid() &&
-        envelope.authority.expected_device != *device_generation) {
-      result.outcome = Outcome::failure(OutcomeCode::StaleDeviceGeneration,
-                                        "the request expects a device generation that was replaced");
-      result.outcome.with("expected", envelope.authority.expected_device.to_string())
-          .with("current", device_generation->to_string());
-      result.explanation.accepted = false;
-      result.explanation.outcome = result.outcome.code();
-      result.explanation.add(ExplanationCode::RejectedStaleDeviceGeneration,
-                             result.outcome.message());
-      return result;
-    }
     if (*device_generation != snapshot.generations.device) {
       result.outcome = Outcome::failure(
           OutcomeCode::StaleDeviceGeneration,
@@ -1100,7 +1224,7 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
     result.explanation.outcome = OutcomeCode::AlreadyCurrent;
     result.explanation.summary = plan.failure_detail;
     result.explanation.add(ExplanationCode::AlreadyCurrent, plan.failure_detail);
-    return result;
+    return settled(std::move(result));
   }
   if (plan.failure != OutcomeCode::Ok) {
     result.outcome = Outcome::failure(plan.failure, plan.failure_detail);
@@ -1155,6 +1279,18 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
 
   AppliedEvidence applied = plan.next.applied;
   bool applied_settled = false;
+  bool device_changed = false;
+  CommitGuard guard;
+  guard.authority = envelope.authority;
+  if (plan.configuration_changed) {
+    guard.topology = current_topology;
+    guard.device = device_generation;
+  }
+  if (kind == PortMutationKind::TransferOwnership && plan.next.ownership.has_value()) {
+    guard.receiver = plan.next.ownership->publisher;
+    guard.receiver_boot = plan.next.ownership->boot;
+  }
+  ApplyTurn turn(impl, envelope.port);
   if (plan.requires_apply && impl.config.adapter_policy != AdapterPolicy::DesiredStateOnly) {
     if (impl.adapter == nullptr) {
       applied.outcome = AppliedOutcome::Unsupported;
@@ -1163,15 +1299,28 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
       applied.source = "no-adapter";
       applied_settled = true;
     } else {
+      if (const Outcome begun = impl.begin_apply(envelope.port, guard, plan.expected);
+          !begun.ok()) {
+        result.outcome = begun;
+        result.lifecycle = snapshot.lifecycle;
+        result.configuration_generation = snapshot.generations.configuration;
+        result.explanation.accepted = false;
+        result.explanation.outcome = begun.code();
+        result.explanation.summary = begun.message();
+        result.explanation.add(explain_code_for(begun.code()), begun.to_string());
+        return result;
+      }
+      turn.taken = true;
       const AdapterApplyResult apply_result =
           impl.adapter->apply(envelope.port, plan.apply_configuration);
-      applied.source = std::string(impl.adapter->label());
+      applied.source = detail::bounded_line(impl.adapter->label(), max_name_length);
       applied.generation = plan.next.generations.configuration;
       applied.verified = false;
       switch (apply_result.status) {
         case AdapterApplyStatus::Applied:
           applied.outcome = AppliedOutcome::Applied;
           applied_settled = true;
+          device_changed = true;
           break;
         case AdapterApplyStatus::Unsupported:
           applied.outcome = AppliedOutcome::Unsupported;
@@ -1256,8 +1405,18 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
     applied_settled = true;
   }
 
-  MutationResult committed =
-      impl.commit(envelope.port, plan.expected, plan, plan.next.provenance, applied, applied_settled);
+  MutationResult committed = impl.commit(envelope.port, guard, plan.expected, plan,
+                                         plan.next.provenance, applied, applied_settled);
+  if (device_changed && !committed.accepted() &&
+      committed.outcome.code() != OutcomeCode::PersistenceIoFailure) {
+    // The device took a configuration that was never committed. The port must not look
+    // trustworthy until somebody has reconciled it.
+    (void)impl.record_apply_uncertainty(
+        envelope.port, envelope.authority, plan.next.generations.configuration,
+        AppliedOutcome::OutcomeUnknown,
+        "the device was changed but the mutation lost its commit: " + committed.outcome.message(),
+        committed.outcome.code());
+  }
   if (committed.accepted()) {
     committed.explanation.add(ExplanationCode::ConfigurationCommitted,
                               std::string(portfabric::to_string(kind)) + " committed generation " +
@@ -1279,8 +1438,9 @@ MutationResult execute_mutation(EngineImpl& impl, const MutationEnvelope& envelo
   return committed;
 }
 
-MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
-  EngineImpl& impl = *impl_;
+namespace {
+
+MutationResult bind_once(EngineImpl& impl, const PortBindingRequest& request) {
   MutationResult result;
   if (impl.shutting_down.load()) {
     result.outcome =
@@ -1310,6 +1470,35 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
     result.explanation.add(ExplanationCode::RejectedWrongEntityClass, "entity class");
     return result;
   }
+  if (std::string text_error;
+      !is_valid(request.provenance_kind) ||
+      !detail::validate_text(request.provenance_source, max_name_length, text_error)) {
+    result.outcome = is_valid(request.provenance_kind)
+                         ? Outcome::failure(OutcomeCode::InvalidText,
+                                            "provenance source: " + text_error)
+                         : Outcome::failure(OutcomeCode::MalformedRequest,
+                                            "the provenance kind is not a legal value");
+    result.explanation.accepted = false;
+    result.explanation.outcome = result.outcome.code();
+    result.explanation.add(ExplanationCode::RejectedMalformedRequest, "provenance source");
+    return result;
+  }
+  AuthorityContext authority;
+  authority.epoch = request.epoch;
+  authority.publisher = request.publisher;
+  authority.boot = request.boot;
+  authority.attempt = request.attempt;
+  const bool delegated = request.publisher.valid() || request.boot.valid();
+  if (delegated) {
+    if (const Outcome checked = impl.check_authority(authority); !checked.ok()) {
+      result.outcome = checked;
+      result.explanation.accepted = false;
+      result.explanation.outcome = checked.code();
+      result.explanation.summary = checked.message();
+      result.explanation.add(explain_code_for(checked.code()), checked.to_string());
+      return result;
+    }
+  }
   {
     std::lock_guard<std::mutex> authority_lock(impl.authority_mutex);
     if (request.epoch != impl.epoch) {
@@ -1325,27 +1514,43 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
 
   // Resolve capability evidence before taking any lock, so a provider call can
   // never run while the runtime holds its state lock.
+  const auto payload = payload_digest_of(digest_bytes(
+      request.port.to_string() + "|" + request.parent_device.to_string() + "|" +
+      request.device_generation.to_string() + "|" + "BIND_PORT"));
   CapabilityBinding provider_evidence;
   bool have_provider_evidence = false;
+  bool known_port = false;
   {
     std::shared_lock<std::shared_mutex> records_lock(impl.records_mutex);
-    const auto found = impl.records.find(request.port);
-    if (found == impl.records.end()) {
-      PortRecord probe;
-      probe.port = request.port;
-      probe.parent_device = request.parent_device;
-      Outcome failure;
-      const CapabilityBinding binding = impl.resolve_capabilities(probe, failure);
-      if (failure.ok() && binding.present) {
-        provider_evidence = binding;
-        have_provider_evidence = true;
-      }
-    }
+    known_port = impl.records.find(request.port) != impl.records.end();
   }
-
+  if (!known_port) {
+    PortRecord probe;
+    probe.port = request.port;
+    probe.parent_device = request.parent_device;
+    Outcome failure;
+    provider_evidence = impl.resolve_capabilities(probe, failure);
+    provider_evidence.source = detail::bounded_line(provider_evidence.source, max_name_length);
+    have_provider_evidence = failure.ok() && provider_evidence.present;
+  }
   PortRecord record;
   {
+    // Authority, device and record are decided together, so that a binding is either complete or
+    // has not happened.
+    std::lock_guard<std::mutex> authority_lock(impl.authority_mutex);
     std::unique_lock<std::shared_mutex> records_lock(impl.records_mutex);
+    if (const Outcome held = delegated ? impl.check_authority_locked(authority, false)
+                             : request.epoch == impl.epoch
+                                 ? Outcome::success()
+                                 : Outcome::failure(OutcomeCode::StaleCoordinatorEpoch,
+                                                    "the coordinator epoch advanced meanwhile");
+        !held.ok()) {
+      result.outcome = held;
+      result.explanation.accepted = false;
+      result.explanation.outcome = held.code();
+      result.explanation.add(explain_code_for(held.code()), held.to_string());
+      return result;
+    }
     const auto found = impl.records.find(request.port);
     if (found != impl.records.end()) {
       const PortRecord& existing = found->second;
@@ -1361,7 +1566,17 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
                                result.outcome.message());
         return result;
       }
-      if (existing.last_mutation.valid() && existing.last_mutation.attempt == request.attempt) {
+      const LastMutationRecord* known = impl.find_attempt(existing, request.attempt);
+      if (known != nullptr && known->payload_digest != payload) {
+        result.outcome = Outcome::failure(
+            OutcomeCode::ConflictDetected,
+            "the mutation attempt identity was already used with a different payload");
+        result.explanation.accepted = false;
+        result.explanation.outcome = result.outcome.code();
+        result.explanation.add(ExplanationCode::RejectedConflictDetected, request.port.to_string());
+        return result;
+      }
+      if (known != nullptr) {
         result.outcome = Outcome::idempotent("the binding attempt is already committed");
         result.lifecycle = existing.lifecycle;
         result.configuration_generation = existing.generations.configuration;
@@ -1380,9 +1595,24 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
       result.explanation.add(ExplanationCode::AlreadyCurrent, request.port.to_string());
       return result;
     }
-    if (impl.records.size() >= impl.config.port_bound) {
-      result.outcome = Outcome::failure(OutcomeCode::ResourceBoundExceeded,
-                                        "the runtime is at its configured port bound");
+    const auto device = impl.devices.find(request.parent_device);
+    if (device != impl.devices.end() && device->second.generation > request.device_generation) {
+      result.outcome = Outcome::failure(OutcomeCode::StaleDeviceGeneration,
+                                        "the device has been replaced by a newer generation");
+      result.explanation.accepted = false;
+      result.explanation.outcome = result.outcome.code();
+      result.explanation.add(ExplanationCode::RejectedStaleDeviceGeneration,
+                             request.device_generation.to_string());
+      return result;
+    }
+    const bool ports_full = impl.records.size() >= impl.config.port_bound;
+    const bool devices_full =
+        device == impl.devices.end() && impl.devices.size() >= impl.config.device_bound;
+    if (ports_full || devices_full) {
+      result.outcome = Outcome::failure(
+          OutcomeCode::ResourceBoundExceeded,
+          ports_full ? "the runtime is at its configured port bound"
+                     : "the device table is at its configured bound");
       result.explanation.accepted = false;
       result.explanation.outcome = result.outcome.code();
       result.explanation.add(ExplanationCode::RejectedResourceBoundExceeded,
@@ -1405,12 +1635,12 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
                                  ? ProvenanceKind::Operator
                                  : request.provenance_kind;
     record.provenance.source = request.provenance_source;
+    record.provenance.publisher = request.publisher;
+    record.provenance.boot = request.boot;
     record.provenance.epoch = request.epoch;
     record.provenance.attempt = request.attempt;
     record.last_mutation.attempt = request.attempt;
-    record.last_mutation.payload_digest =
-        payload_digest_of(digest_bytes(request.port.to_string() + "|" +
-                                       request.parent_device.to_string() + "|" + "BIND_PORT"));
+    record.last_mutation.payload_digest = payload;
     record.last_mutation.result_generation = PortConfigurationGeneration{};
     record.status_reason = "BOUND";
     std::string validation_error;
@@ -1425,43 +1655,26 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
     impl.index_add(record);
     impl.generation =
         impl.generation.valid() ? impl.generation.next() : EngineGeneration::from_value(1);
-  }
-  {
-    std::lock_guard<std::mutex> authority_lock(impl.authority_mutex);
-    const auto existing = impl.devices.find(request.parent_device);
-    if (existing == impl.devices.end()) {
-      if (impl.devices.size() >= impl.config.device_bound) {
-        result.outcome = Outcome::failure(OutcomeCode::ResourceBoundExceeded,
-                                          "the device table is at its configured bound");
-        result.explanation.accepted = false;
-        result.explanation.outcome = result.outcome.code();
-        return result;
-      }
-      DeviceBinding binding;
+    if (device == impl.devices.end() || device->second.generation < request.device_generation) {
+      DeviceBinding& binding = impl.devices[request.parent_device];
       binding.device = request.parent_device;
       binding.generation = request.device_generation;
       binding.source = request.provenance_source;
-      impl.devices.emplace(request.parent_device, std::move(binding));
-    } else if (existing->second.generation < request.device_generation) {
-      existing->second.generation = request.device_generation;
-      existing->second.source = request.provenance_source;
-    } else if (existing->second.generation > request.device_generation) {
-      std::unique_lock<std::shared_mutex> records_lock(impl.records_mutex);
-      impl.records.erase(request.port);
-      impl.index_remove(record);
-      result.outcome = Outcome::failure(OutcomeCode::StaleDeviceGeneration,
-                                        "the device has been replaced by a newer generation");
-      result.explanation.accepted = false;
-      result.explanation.outcome = result.outcome.code();
-      result.explanation.add(ExplanationCode::RejectedStaleDeviceGeneration,
-                             request.device_generation.to_string());
-      return result;
     }
   }
-  (void)impl.persist_locked_state();
+  const Outcome persisted = impl.persist_locked_state();
   result.lifecycle = PortLifecycle::Unconfigured;
   result.configuration_generation = record.generations.configuration;
   result.record_digest = digest_record(record);
+  if (!persisted.ok()) {
+    result.outcome = Outcome::failure(
+        OutcomeCode::PersistenceIoFailure,
+        "the port was bound in memory but durable state could not be written");
+    result.outcome.with("persistence", persisted.to_string());
+    result.explanation.accepted = false;
+    result.explanation.outcome = result.outcome.code();
+    return result;
+  }
   result.outcome = Outcome::success("canonical port identity bound");
   result.explanation.accepted = true;
   result.explanation.outcome = OutcomeCode::Ok;
@@ -1470,10 +1683,28 @@ MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
   return result;
 }
 
+}  // namespace
+
+MutationResult PortFabricEngine::bind_port(const PortBindingRequest& request) {
+  MutationResult result = bind_once(*impl_, request);
+  if (result.outcome.accepted() && !result.outcome.advanced()) {
+    // The binding is in force. Repeating that is only right once it is durable as well.
+    if (const Outcome durable = impl_->repair_durability(); !durable.ok()) {
+      result.outcome = Outcome::failure(
+          OutcomeCode::PersistenceIoFailure,
+          "the port was bound in memory but durable state could not be written");
+      result.outcome.with("persistence", durable.to_string());
+      result.explanation.accepted = false;
+      result.explanation.outcome = result.outcome.code();
+    }
+  }
+  return result;
+}
+
 MutationResult PortFabricEngine::configure(const ConfigureRequest& request) {
   return execute_mutation(
       *impl_, request.envelope, PortMutationKind::Configure,
-      canonical_payload(request.configuration),
+      "CONFIGURE|" + canonical_payload(request.configuration),
       [&request](const MutationBuildInput& input, MutationPlan& plan) {
         build_configure(input, request, plan);
       },
@@ -1483,7 +1714,7 @@ MutationResult PortFabricEngine::configure(const ConfigureRequest& request) {
 MutationResult PortFabricEngine::reconfigure(const ReconfigureRequest& request) {
   return execute_mutation(
       *impl_, request.envelope, PortMutationKind::Reconfigure,
-      canonical_payload(request.configuration),
+      "RECONFIGURE|" + canonical_payload(request.configuration),
       [&request](const MutationBuildInput& input, MutationPlan& plan) {
         build_reconfigure(input, request, plan);
       },
@@ -1516,6 +1747,7 @@ MutationResult PortFabricEngine::assign_profile(const ProfileRequest& request) {
 MutationResult PortFabricEngine::bind_capabilities(const CapabilityRequest& request) {
   const std::string payload =
       std::string("BIND_CAPABILITIES|") + request.binding.generation.to_string() + "|" +
+      request.binding.evidence_generation.to_string() + "|" + request.binding.source + "|" +
       request.binding.capabilities.to_string();
   return execute_mutation(
       *impl_, request.envelope, PortMutationKind::BindCapabilities, payload,
@@ -1554,10 +1786,19 @@ MutationResult PortFabricEngine::retire(const FenceRequest& request) {
       ProvenanceKind::Operator);
 }
 
+namespace {
+
+std::string ownership_payload(const OwnershipRequest& request) {
+  return request.owner.to_string() + (request.exclusive ? "|EXCLUSIVE|" : "|SHARED|") +
+         request.delegate_publisher.to_string() + "|" + request.delegate_boot.to_string();
+}
+
+}  // namespace
+
 MutationResult PortFabricEngine::claim_ownership(const OwnershipRequest& request) {
   const std::string payload = std::string("CLAIM_OWNERSHIP|") +
                               std::string(portfabric::to_string(request.owner_kind)) + "|" +
-                              request.owner.to_string();
+                              ownership_payload(request);
   return execute_mutation(
       *impl_, request.envelope, PortMutationKind::ClaimOwnership, payload,
       [&request](const MutationBuildInput& input, MutationPlan& plan) {
@@ -1569,7 +1810,7 @@ MutationResult PortFabricEngine::claim_ownership(const OwnershipRequest& request
 MutationResult PortFabricEngine::transfer_ownership(const OwnershipRequest& request) {
   const std::string payload = std::string("TRANSFER_OWNERSHIP|") +
                               std::string(portfabric::to_string(request.owner_kind)) + "|" +
-                              request.owner.to_string();
+                              ownership_payload(request);
   return execute_mutation(
       *impl_, request.envelope, PortMutationKind::TransferOwnership, payload,
       [&request](const MutationBuildInput& input, MutationPlan& plan) {
@@ -1590,7 +1831,7 @@ MutationResult PortFabricEngine::release_ownership(const OwnershipRequest& reque
 MutationResult PortFabricEngine::record_applied_evidence(const EvidenceRequest& request) {
   const std::string payload = std::string("RECORD_APPLIED_EVIDENCE|") +
                               std::string(portfabric::to_string(request.evidence.outcome)) + "|" +
-                              request.evidence.generation.to_string();
+                              request.evidence.generation.to_string() + "|" + request.evidence.source;
   return execute_mutation(
       *impl_, request.envelope, PortMutationKind::RecordAppliedEvidence, payload,
       [&request](const MutationBuildInput& input, MutationPlan& plan) {

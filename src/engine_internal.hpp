@@ -40,6 +40,17 @@ struct ExpectedState {
   std::string to_string() const;
 };
 
+/// What a mutation was authorized and planned against outside the record itself. The commit
+/// compares it again: authority or context that ended meanwhile authorizes nothing.
+struct CommitGuard {
+  AuthorityContext authority;
+  std::optional<TopologyGeneration> topology;
+  std::optional<DeviceGeneration> device;
+  /// Process incarnation that receives the port. Invalid when nobody else does.
+  PublisherId receiver;
+  WorkerBootId receiver_boot;
+};
+
 /// Read-only inputs a mutation builder may consult.
 struct MutationBuildInput {
   const PortRecord& current;
@@ -94,6 +105,9 @@ struct EngineImpl {
   std::map<PortId, std::set<PortId>> derived_from_index;
   std::set<PortId> revalidation_required;
   EngineGeneration generation;
+  /// Mutations committed before the last one of each port, oldest first and bounded. Without
+  /// them the replay of an older attempt would be applied a second time.
+  std::unordered_map<PortId, std::vector<LastMutationRecord>> earlier_mutations;
 
   // ---- profiles -----------------------------------------------------------
   mutable std::mutex profiles_mutex;
@@ -105,10 +119,17 @@ struct EngineImpl {
   TopologyGeneration topology;
   std::map<PublisherId, PublisherRecord> publishers;
   std::map<DeviceId, DeviceBinding> devices;
+  /// Incarnations that were fenced and then replaced, oldest first and bounded per publisher.
+  std::map<PublisherId, std::vector<PublisherRecord>> replaced_incarnations;
+  /// Ports whose device is being changed at this moment. Guarded by records_mutex.
+  std::set<PortId> applying;
 
   // ---- persistence --------------------------------------------------------
   mutable std::mutex persistence_mutex;
   bool durability_dirty = false;
+  /// load() found a container it could not take over. Writing automatically would destroy it.
+  /// Guarded by persistence_mutex.
+  bool container_refused = false;
 
   std::atomic<bool> shutting_down{false};
 
@@ -129,6 +150,17 @@ struct EngineImpl {
   /// Authority gate. Returns an outcome that is not ok when the context is
   /// rejected. Never called with any lock held.
   Outcome check_authority(const AuthorityContext& authority);
+  /// The same check with authority_mutex held. Registers an unknown incarnation only when asked.
+  Outcome check_authority_locked(const AuthorityContext& authority, bool register_unknown);
+  /// True when the incarnation was fenced at any time that is still remembered.
+  /// authority_mutex must be held.
+  bool incarnation_is_fenced(const PublisherId& publisher, const WorkerBootId& boot) const;
+  /// Replaces the incarnation of a publisher. The previous one is fenced for good and loses
+  /// every ownership. authority_mutex must be held.
+  void replace_incarnation(PublisherRecord& current, const WorkerBootId& boot);
+  /// Looks an attempt up among the committed mutations of a port. records_mutex must be held.
+  const LastMutationRecord* find_attempt(const PortRecord& record,
+                                         const MutationAttemptId& attempt) const;
 
   /// Resolves capability evidence for a port: bound evidence when present,
   /// otherwise a fresh reading from the provider. Never called with a lock held.
@@ -136,7 +168,12 @@ struct EngineImpl {
 
   /// Commits a plan under the records write lock, with compare-and-commit
   /// against the generation expectations. Never called with a lock held.
-  MutationResult commit(const PortId& port, const ExpectedState& expected, const MutationPlan& plan,
+  /// Takes the turn to change the device of a port. Two mutations never change one device at the
+  /// same time, and one that is already out of date never touches it. end_apply() gives it back.
+  Outcome begin_apply(const PortId& port, const CommitGuard& guard, const ExpectedState& expected);
+  void end_apply(const PortId& port);
+  MutationResult commit(const PortId& port, const CommitGuard& guard, const ExpectedState& expected,
+                        const MutationPlan& plan,
                         const Provenance& provenance, const AppliedEvidence& applied,
                         bool applied_settled);
 
@@ -146,8 +183,6 @@ struct EngineImpl {
                                           AppliedOutcome outcome, std::string detail,
                                           OutcomeCode code);
 
-  /// Marks a port as requiring revalidation and persists if configured.
-  void mark_revalidation(const PortId& port, std::string reason, std::string detail);
 
   /// Releases every ownership held by one process incarnation. Called with the
   /// authority lock held, which is the documented authority -> records order.
@@ -157,6 +192,12 @@ struct EngineImpl {
   void release_ownership_before_epoch(CoordinatorEpoch epoch);
 
   Outcome persist_locked_state();
+  /// Reads the container and takes its state over, or changes nothing.
+  Outcome recover();
+  /// Writes the state again when an earlier automatic write failed.
+  Outcome repair_durability();
+  /// Everything the container holds. Never called with a lock held but persistence_mutex.
+  PersistedState gather_state() const;
 };
 
 /// Alias of the mutation builder callback type used by execute_mutation.

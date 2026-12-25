@@ -10,15 +10,20 @@
 // proven path.
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #include "portfabric/engine.hpp"
+#include "portfabric/limits.hpp"
 #include "portfabric/persistence.hpp"
 #include "portfabric/platform.hpp"
 #include "portfabric/server.hpp"
@@ -57,12 +62,29 @@ void print_usage() {
       std::string(portfabric::version_string()).c_str());
 }
 
+/// Reads a whole decimal number within bounds. Anything else is refused, never cut to size.
+template <class Number>
+bool parse_number(const std::string& text, std::uint64_t minimum, std::uint64_t maximum,
+                  Number& out) {
+  std::uint64_t value = 0;
+  const auto [end, code] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (text.empty() || code != std::errc{} || end != text.data() + text.size() || value < minimum ||
+      value > maximum) {
+    return false;
+  }
+  out = static_cast<Number>(value);
+  return true;
+}
+
 bool parse(int argc, char** argv, Options& options) {
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
+    bool complete = true;
     auto next = [&](std::string& target) {
       if (index + 1 < argc) {
         target = argv[++index];
+      } else {
+        complete = false;
       }
     };
     if (argument == "--address") {
@@ -70,7 +92,7 @@ bool parse(int argc, char** argv, Options& options) {
     } else if (argument == "--port") {
       std::string value;
       next(value);
-      options.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
+      complete = complete && parse_number(value, 0, 65535, options.port);
     } else if (argument == "--state") {
       next(options.state_path);
     } else if (argument == "--stop-file") {
@@ -78,7 +100,7 @@ bool parse(int argc, char** argv, Options& options) {
     } else if (argument == "--epoch") {
       std::string value;
       next(value);
-      options.epoch = std::strtoull(value.c_str(), nullptr, 10);
+      complete = complete && parse_number(value, 1, UINT64_MAX - 1, options.epoch);
     } else if (argument == "--coordinator") {
       next(options.coordinator);
     } else if (argument == "--fabric") {
@@ -96,23 +118,32 @@ bool parse(int argc, char** argv, Options& options) {
       std::fprintf(stderr, "unknown option: %s\n", argument.c_str());
       return false;
     }
+    if (!complete) {
+      std::fprintf(stderr, "the option %s lacks a usable value\n", argument.c_str());
+      return false;
+    }
   }
   return true;
 }
 
-void add_synthetic(portfabric::SyntheticFabric& fabric, const std::string& spec,
+/// Adds the synthetic device a CLASS:COUNT text describes. Returns false for any other text.
+bool add_synthetic(portfabric::SyntheticFabric& fabric, const std::string& spec,
                    const std::string& device_label) {
   std::string class_name = spec;
   std::uint32_t count = 8;
   const std::size_t separator = spec.find(':');
   if (separator != std::string::npos) {
     class_name = spec.substr(0, separator);
-    count = static_cast<std::uint32_t>(std::strtoul(spec.c_str() + separator + 1, nullptr, 10));
+    if (!parse_number(spec.substr(separator + 1), 1, portfabric::max_ports_per_device, count)) {
+      return false;
+    }
   }
   portfabric::SyntheticPortClass port_class = portfabric::SyntheticPortClass::Spine400G;
-  (void)portfabric::parse_synthetic_class(class_name, port_class);
-  (void)fabric.add_device(device_label, port_class, count,
-                          portfabric::PortEntityClass::SyntheticPort);
+  return portfabric::parse_synthetic_class(class_name, port_class) &&
+         fabric
+             .add_device(device_label, port_class, count,
+                         portfabric::PortEntityClass::SyntheticPort)
+             .valid();
 }
 
 }  // namespace
@@ -125,7 +156,10 @@ int main(int argc, char** argv) {
   }
 
   portfabric::SyntheticFabric fabric("coordinator-synthetic");
-  add_synthetic(fabric, options.synthetic_spec, options.synthetic_device);
+  if (!add_synthetic(fabric, options.synthetic_spec, options.synthetic_device)) {
+    std::fprintf(stderr, "malformed synthetic inventory: %s\n", options.synthetic_spec.c_str());
+    return 2;
+  }
   portfabric::SyntheticCapabilityProvider provider(fabric);
   portfabric::SyntheticAdapter adapter(fabric);
 
@@ -133,6 +167,10 @@ int main(int argc, char** argv) {
   config.fabric = portfabric::FabricId::from_validated(options.fabric);
   config.site = portfabric::SiteId::from_validated(options.site);
   config.coordinator = portfabric::PublisherId::from_validated(options.coordinator);
+  if (!config.fabric.valid() || !config.site.valid() || !config.coordinator.valid()) {
+    std::fprintf(stderr, "malformed fabric, site or coordinator identity\n");
+    return 2;
+  }
   config.epoch = portfabric::CoordinatorEpoch::from_value(options.epoch);
   config.persistence_path = options.state_path;
   config.persistence = options.state_path.empty() ? portfabric::PersistenceMode::Manual
@@ -149,7 +187,12 @@ int main(int argc, char** argv) {
   if (!options.state_path.empty()) {
     const portfabric::Outcome loaded = engine.load();
     std::printf("recovery=%s\n", loaded.to_string().c_str());
-    if (!loaded.ok() && loaded.code() != portfabric::OutcomeCode::PersistenceIoFailure) {
+    // Only a container that does not exist yet is a fresh start. One that cannot be read must
+    // not be replaced by an empty state.
+    std::error_code error;
+    const bool fresh = !std::filesystem::exists(std::filesystem::path(options.state_path), error) &&
+                       !error;
+    if (!loaded.ok() && !fresh) {
       std::fflush(stdout);
       return 1;
     }
@@ -188,13 +231,15 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
 
+  bool durable = true;
   const portfabric::Outcome joined = server.join();
   std::printf("shutdown=%s\n", joined.to_string().c_str());
   if (!options.state_path.empty()) {
     const portfabric::Outcome saved = engine.save();
     std::printf("persisted=%s\n", saved.to_string().c_str());
+    durable = saved.ok();
   }
   std::printf("stopped=true\n");
   std::fflush(stdout);
-  return 0;
+  return durable ? 0 : 1;
 }

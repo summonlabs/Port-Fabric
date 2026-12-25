@@ -7,12 +7,17 @@
 namespace portfabric {
 
 Outcome EngineImpl::check_authority(const AuthorityContext& authority) {
+  std::lock_guard<std::mutex> lock(authority_mutex);
+  return check_authority_locked(authority, true);
+}
+
+Outcome EngineImpl::check_authority_locked(const AuthorityContext& authority,
+                                           bool register_unknown) {
   if (!authority.valid()) {
     return Outcome::failure(OutcomeCode::MalformedRequest,
                             "the authority context is incomplete (epoch, publisher, boot and "
                             "attempt identity are all required)");
   }
-  std::lock_guard<std::mutex> lock(authority_mutex);
   if (authority.epoch != epoch) {
     return Outcome::failure(OutcomeCode::StaleCoordinatorEpoch,
                             "the request carries a coordinator epoch that is not current")
@@ -21,7 +26,7 @@ Outcome EngineImpl::check_authority(const AuthorityContext& authority) {
   }
   const auto found = publishers.find(authority.publisher);
   if (found == publishers.end()) {
-    if (config.publisher_registration == PublisherRegistration::Explicit) {
+    if (config.publisher_registration == PublisherRegistration::Explicit || !register_unknown) {
       return Outcome::failure(OutcomeCode::UnknownPublisher, "the publisher is not registered")
           .with("publisher", authority.publisher.to_string());
     }
@@ -51,6 +56,49 @@ Outcome EngineImpl::check_authority(const AuthorityContext& authority) {
         .with("boot", authority.boot.to_string());
   }
   return Outcome::success();
+}
+
+bool EngineImpl::incarnation_is_fenced(const PublisherId& publisher, const WorkerBootId& boot) const {
+  const auto current = publishers.find(publisher);
+  if (current != publishers.end() && current->second.boot == boot) {
+    return current->second.fenced;
+  }
+  const auto replaced = replaced_incarnations.find(publisher);
+  return replaced != replaced_incarnations.end() &&
+         std::any_of(replaced->second.begin(), replaced->second.end(),
+                     [&boot](const PublisherRecord& record) { return record.boot == boot; });
+}
+
+void EngineImpl::replace_incarnation(PublisherRecord& current, const WorkerBootId& boot) {
+  constexpr std::size_t kRemembered = 64;
+  std::vector<PublisherRecord>& replaced = replaced_incarnations[current.publisher];
+  PublisherRecord previous = current;
+  previous.fenced = true;
+  replaced.push_back(previous);
+  if (replaced.size() > kRemembered) {
+    replaced.erase(replaced.begin());
+  }
+  current.boot = boot;
+  current.epoch = epoch;
+  current.fenced = false;
+  release_ownership_of(previous.publisher, previous.boot);
+}
+
+const LastMutationRecord* EngineImpl::find_attempt(const PortRecord& record,
+                                                   const MutationAttemptId& attempt) const {
+  if (record.last_mutation.valid() && record.last_mutation.attempt == attempt) {
+    return &record.last_mutation;
+  }
+  const auto earlier = earlier_mutations.find(record.port);
+  if (earlier == earlier_mutations.end()) {
+    return nullptr;
+  }
+  for (const LastMutationRecord& mutation : earlier->second) {
+    if (mutation.attempt == attempt) {
+      return &mutation;
+    }
+  }
+  return nullptr;
 }
 
 CapabilityBinding EngineImpl::resolve_capabilities(const PortRecord& record,
@@ -137,89 +185,88 @@ void EngineImpl::release_ownership_before_epoch(CoordinatorEpoch current_epoch) 
   }
 }
 
-Outcome EngineImpl::persist_locked_state() {
-  PersistenceMode mode = PersistenceMode::Manual;
-  std::string path;
-  {
-    std::lock_guard<std::mutex> config_lock(authority_mutex);
-    mode = config.persistence;
-    path = config.persistence_path;
+PersistedState EngineImpl::gather_state() const {
+  PersistedState state;
+  // One view of the whole state, in the documented lock order.
+  std::lock_guard<std::mutex> profile_lock(profiles_mutex);
+  std::lock_guard<std::mutex> authority_lock(authority_mutex);
+  std::shared_lock<std::shared_mutex> records_lock(records_mutex);
+  state.fabric = config.fabric;
+  state.site = config.site;
+  state.epoch = epoch;
+  state.topology = topology;
+  // Fenced incarnations come before the current one of the same publisher. When there are more
+  // than a container takes, the ones that are left out belong to the first publishers.
+  std::size_t surplus = publishers.size();
+  for (const auto& [publisher, replaced] : replaced_incarnations) {
+    (void)publisher;
+    surplus += replaced.size();
   }
-  if (mode != PersistenceMode::Automatic) {
+  surplus = surplus > max_publishers ? surplus - max_publishers : 0;
+  for (const auto& [publisher, record] : publishers) {
+    const auto replaced = replaced_incarnations.find(publisher);
+    if (replaced != replaced_incarnations.end()) {
+      for (const PublisherRecord& previous : replaced->second) {
+        if (surplus > 0) {
+          --surplus;
+          continue;
+        }
+        state.publishers.push_back(previous);
+      }
+    }
+    state.publishers.push_back(record);
+  }
+  state.devices.reserve(devices.size());
+  for (const auto& [device, binding] : devices) {
+    (void)device;
+    state.devices.push_back(binding);
+  }
+  state.profiles = profiles.list();
+  state.engine_generation = generation;
+  state.records.reserve(records.size());
+  for (const auto& [port, record] : records) {
+    (void)port;
+    state.records.push_back(record);
+  }
+  return state;
+}
+
+Outcome EngineImpl::persist_locked_state() {
+  if (config.persistence != PersistenceMode::Automatic) {
     return Outcome::success("persistence is manual");
   }
-  if (path.empty()) {
+  if (config.persistence_path.empty()) {
     return Outcome::failure(OutcomeCode::PersistenceIoFailure,
                             "automatic persistence is enabled without a container path");
   }
-  PersistedState state;
-  {
-    std::lock_guard<std::mutex> authority_lock(authority_mutex);
-    state.fabric = config.fabric;
-    state.site = config.site;
-    state.epoch = epoch;
-    state.topology = topology;
-    state.publishers.reserve(publishers.size());
-    for (const auto& [publisher, record] : publishers) {
-      (void)publisher;
-      state.publishers.push_back(record);
-    }
-    state.devices.reserve(devices.size());
-    for (const auto& [device, binding] : devices) {
-      (void)device;
-      state.devices.push_back(binding);
-    }
-  }
-  {
-    std::lock_guard<std::mutex> profile_lock(profiles_mutex);
-    state.profiles = profiles.list();
-  }
-  {
-    std::shared_lock<std::shared_mutex> records_lock(records_mutex);
-    state.engine_generation = generation;
-    state.records.reserve(records.size());
-    for (const auto& [port, record] : records) {
-      (void)port;
-      state.records.push_back(record);
-    }
-  }
+  // One writer at a time, from the reading of the state to the replacement of the container.
+  // Otherwise an older state could replace a newer one.
   std::lock_guard<std::mutex> persistence_lock(persistence_mutex);
-  const Outcome written = PersistenceStore::save(path, state);
+  if (container_refused) {
+    return Outcome::failure(OutcomeCode::PersistenceIoFailure,
+                            "the existing container could not be recovered and is not replaced");
+  }
+  const Outcome written = PersistenceStore::save(config.persistence_path, gather_state());
   durability_dirty = !written.ok();
   return written;
 }
 
-void EngineImpl::mark_revalidation(const PortId& port, std::string reason,
-                                               std::string detail) {
+Outcome EngineImpl::repair_durability() {
   {
-    std::unique_lock<std::shared_mutex> lock(records_mutex);
-    const auto found = records.find(port);
-    if (found == records.end()) {
-      return;
+    std::lock_guard<std::mutex> persistence_lock(persistence_mutex);
+    if (!durability_dirty) {
+      return Outcome::success("the durable state is current");
     }
-    PortRecord before = found->second;
-    PortRecord after = before;
-    if (is_live(after.lifecycle) || after.lifecycle == PortLifecycle::Unconfigured) {
-      after.lifecycle = PortLifecycle::RevalidationRequired;
-      after.generations.lifecycle = after.generations.lifecycle.valid()
-                                        ? after.generations.lifecycle.next()
-                                        : LifecycleGeneration::from_value(1);
-    }
-    after.drift = DriftState::RevalidationRequired;
-    after.status_reason = std::move(reason);
-    after.status_detail = std::move(detail);
-    index_update(before, after);
-    found->second = std::move(after);
-    generation = generation.valid() ? generation.next() : EngineGeneration::from_value(1);
   }
-  (void)persist_locked_state();
+  return persist_locked_state();
 }
 
 MutationResult EngineImpl::record_apply_uncertainty(
     const PortId& port, const AuthorityContext& authority,
     const PortConfigurationGeneration& configuration_generation, AppliedOutcome outcome,
-    std::string detail, OutcomeCode code) {
+    std::string raw_detail, OutcomeCode code) {
   MutationResult result;
+  const std::string detail = detail::bounded_line(raw_detail, max_description_length);
   result.outcome = Outcome::failure(code, detail);
   {
     std::unique_lock<std::shared_mutex> lock(records_mutex);
@@ -232,7 +279,8 @@ MutationResult EngineImpl::record_apply_uncertainty(
     after.applied.outcome = outcome;
     after.applied.generation = configuration_generation;
     after.applied.verified = false;
-    after.applied.source = adapter != nullptr ? std::string(adapter->label()) : std::string("adapter");
+    after.applied.source = adapter != nullptr ? detail::bounded_line(adapter->label(), max_name_length)
+                                              : std::string("adapter");
     after.generations.evidence = after.generations.evidence.valid()
                                      ? after.generations.evidence.next()
                                      : EvidenceGeneration::from_value(1);
@@ -256,13 +304,17 @@ MutationResult EngineImpl::record_apply_uncertainty(
     }
     after.status_detail = detail;
     after.provenance.kind = ProvenanceKind::Recovery;
+    after.provenance.publisher = authority.publisher;
+    after.provenance.boot = authority.boot;
     after.provenance.epoch = authority.epoch;
     after.provenance.attempt = authority.attempt;
     index_update(before, after);
     found->second = std::move(after);
     generation = generation.next();
   }
-  (void)persist_locked_state();
+  if (const Outcome persisted = persist_locked_state(); !persisted.ok()) {
+    result.outcome.with("persistence", persisted.to_string());
+  }
   result.explanation.accepted = false;
   result.explanation.outcome = code;
   result.explanation.summary = detail;
@@ -286,7 +338,78 @@ std::string ExpectedState::to_string() const {
   return out;
 }
 
-MutationResult EngineImpl::commit(const PortId& port, const ExpectedState& expected,
+namespace {
+
+/// Compares what a mutation was prepared against with the present. authority_mutex and
+/// records_mutex must be held.
+Outcome guard_still_holds(EngineImpl& impl, const PortId& port, const CommitGuard& guard) {
+  if (const Outcome held = impl.check_authority_locked(guard.authority, false); !held.ok()) {
+    return held;
+  }
+  if (guard.topology.has_value() && *guard.topology != impl.topology) {
+    return Outcome::failure(OutcomeCode::StaleTopologyGeneration,
+                            "the topology generation advanced while this mutation was prepared");
+  }
+  const auto record = impl.records.find(port);
+  if (guard.device.has_value() && record != impl.records.end()) {
+    const auto device = impl.devices.find(record->second.parent_device);
+    if (device == impl.devices.end() || device->second.generation != *guard.device) {
+      return Outcome::failure(OutcomeCode::StaleDeviceGeneration,
+                              "the device was replaced while this mutation was prepared");
+    }
+  }
+  if (!guard.receiver.valid()) {
+    return Outcome::success();
+  }
+  if (impl.incarnation_is_fenced(guard.receiver, guard.receiver_boot)) {
+    return Outcome::failure(OutcomeCode::PublisherFenced,
+                            "the receiving process incarnation is fenced");
+  }
+  const auto receiver = impl.publishers.find(guard.receiver);
+  if (receiver == impl.publishers.end()) {
+    return impl.config.publisher_registration == PublisherRegistration::Explicit
+               ? Outcome::failure(OutcomeCode::UnknownPublisher,
+                                  "the receiving publisher is not registered")
+               : Outcome::success();
+  }
+  return receiver->second.boot == guard.receiver_boot
+             ? Outcome::success()
+             : Outcome::failure(OutcomeCode::StaleWorkerBoot,
+                                "the receiving publisher runs a different worker boot");
+}
+
+}  // namespace
+
+Outcome EngineImpl::begin_apply(const PortId& port, const CommitGuard& guard,
+                                const ExpectedState& expected) {
+  std::lock_guard<std::mutex> authority_lock(authority_mutex);
+  std::unique_lock<std::shared_mutex> lock(records_mutex);
+  if (const Outcome held = guard_still_holds(*this, port, guard); !held.ok()) {
+    return held;
+  }
+  const auto found = records.find(port);
+  if (found == records.end()) {
+    return Outcome::failure(OutcomeCode::UnknownPort,
+                            "the port identity is not bound to this runtime");
+  }
+  if (!expected.matches(found->second)) {
+    return Outcome::failure(OutcomeCode::StaleConfigurationGeneration,
+                            "authoritative state changed while this mutation was prepared");
+  }
+  if (!applying.insert(port).second) {
+    return Outcome::failure(OutcomeCode::StaleConfigurationGeneration,
+                            "another mutation of this generation is already changing the device");
+  }
+  return Outcome::success();
+}
+
+void EngineImpl::end_apply(const PortId& port) {
+  std::unique_lock<std::shared_mutex> lock(records_mutex);
+  applying.erase(port);
+}
+
+MutationResult EngineImpl::commit(const PortId& port, const CommitGuard& guard,
+                                              const ExpectedState& expected,
                                               const MutationPlan& plan,
                                               const Provenance& provenance,
                                               const AppliedEvidence& applied,
@@ -294,7 +417,16 @@ MutationResult EngineImpl::commit(const PortId& port, const ExpectedState& expec
   MutationResult result;
   PortRecord final_record;
   {
+    std::lock_guard<std::mutex> authority_lock(authority_mutex);
     std::unique_lock<std::shared_mutex> lock(records_mutex);
+    if (const Outcome held = guard_still_holds(*this, port, guard); !held.ok()) {
+      result.outcome = held;
+      result.explanation.accepted = false;
+      result.explanation.outcome = held.code();
+      result.explanation.summary = held.message();
+      result.explanation.add(explain_code_for(held.code()), held.to_string());
+      return result;
+    }
     const auto found = records.find(port);
     if (found == records.end()) {
       result.outcome = Outcome::failure(OutcomeCode::UnknownPort,
@@ -305,8 +437,18 @@ MutationResult EngineImpl::commit(const PortId& port, const ExpectedState& expec
       return result;
     }
     PortRecord& current = found->second;
-    if (current.last_mutation.attempt.valid() &&
-        current.last_mutation.attempt == plan.next.last_mutation.attempt) {
+    if (const LastMutationRecord* known =
+            find_attempt(current, plan.next.last_mutation.attempt);
+        known != nullptr) {
+      if (known->payload_digest != plan.next.last_mutation.payload_digest) {
+        result.outcome = Outcome::failure(
+            OutcomeCode::ConflictDetected,
+            "the mutation attempt identity was already used with a different payload");
+        result.explanation.accepted = false;
+        result.explanation.outcome = result.outcome.code();
+        result.explanation.add(ExplanationCode::RejectedConflictDetected, port.to_string());
+        return result;
+      }
       result.outcome = Outcome::idempotent(
           "the mutation attempt was already committed by a concurrent request");
       result.lifecycle = current.lifecycle;
@@ -357,6 +499,14 @@ MutationResult EngineImpl::commit(const PortId& port, const ExpectedState& expec
     updated.provenance = provenance;
     if (applied_settled) {
       updated.applied = applied;
+    }
+    if (current.last_mutation.valid()) {
+      constexpr std::size_t kRemembered = 32;
+      std::vector<LastMutationRecord>& earlier = earlier_mutations[port];
+      earlier.push_back(current.last_mutation);
+      if (earlier.size() > kRemembered) {
+        earlier.erase(earlier.begin());
+      }
     }
     index_update(current, updated);
     current = std::move(updated);

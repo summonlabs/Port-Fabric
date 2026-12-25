@@ -31,6 +31,10 @@ bool is_valid_utf8(std::string_view text) noexcept;
 /// on a single deterministic line without changing its meaning.
 std::string single_line(std::string_view text);
 
+/// Cuts a text that a device or a caller supplied to one bounded line, so that a record that
+/// keeps it can always be stored.
+std::string bounded_line(std::string_view text, std::size_t max_length);
+
 /// Renders bytes as lowercase hexadecimal.
 std::string to_hex(const std::vector<std::byte>& bytes);
 

@@ -37,6 +37,28 @@ bool runtime_ok() {
   return guard.ok();
 }
 
+bool set_nonblocking(socket_handle socket) {
+  u_long enabled = 1;
+  return ioctlsocket(socket, static_cast<long>(FIONBIO), &enabled) == 0;
+}
+
+bool cancelled(const std::atomic<bool>* cancel) { return cancel != nullptr && cancel->load(); }
+
+/// Waits until the socket is ready, the caller cancels or the wait fails.
+bool wait_ready(socket_handle socket, SHORT events, const std::atomic<bool>* cancel) {
+  constexpr INT kCancelCheckMilliseconds = 50;
+  while (!cancelled(cancel)) {
+    WSAPOLLFD entry{};
+    entry.fd = socket;
+    entry.events = events;
+    const int ready = WSAPoll(&entry, 1, kCancelCheckMilliseconds);
+    if (ready != 0) {
+      return ready > 0;
+    }
+  }
+  return false;
+}
+
 std::string socket_error_text(const char* prefix) {
   const int code = WSAGetLastError();
   std::string text = prefix;
@@ -48,15 +70,11 @@ std::string socket_error_text(const char* prefix) {
 
 #else
 
-bool runtime_ok() { return false; }
-
-std::string socket_error_text(const char* prefix) { return std::string(prefix); }
-
-#endif
-
 const char* kUnsupported =
     "the distributed transport is implemented for Windows in this release; the capability is "
     "UNSUPPORTED on this platform";
+
+#endif
 
 }  // namespace
 
@@ -72,7 +90,7 @@ stop_handle net_create_stop_handle() {
 #ifdef _WIN32
   return static_cast<stop_handle>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 #else
-  return -1;
+  return nullptr;
 #endif
 }
 
@@ -184,14 +202,10 @@ socket_handle net_accept(socket_handle listener, stop_handle stop, bool& stopped
       if (client == invalid_socket) {
         error = socket_error_text("an inbound connection could not be accepted");
       } else {
-        // The accepted socket inherits the non-blocking mode implied by the
-        // listening socket's event association. Clear the association and force
-        // the session socket back to blocking mode, otherwise the first receive
-        // would fail with WSAEWOULDBLOCK.
+        // The session waits for readiness itself, so that it can be told to stop.
         WSAEventSelect(client, nullptr, 0);
-        u_long blocking = 0;
-        if (ioctlsocket(client, FIONBIO, &blocking) != 0) {
-          error = socket_error_text("a session socket could not be set to blocking mode");
+        if (!set_nonblocking(client)) {
+          error = socket_error_text("a session socket could not be set to non-blocking mode");
           ::closesocket(client);
           client = invalid_socket;
         } else {
@@ -242,7 +256,8 @@ socket_handle net_connect(const std::string& address, std::uint16_t port, std::s
     if (socket == invalid_socket) {
       continue;
     }
-    if (::connect(socket, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0) {
+    if (::connect(socket, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0 ||
+        !set_nonblocking(socket)) {
       ::closesocket(socket);
       continue;
     }
@@ -265,13 +280,21 @@ socket_handle net_connect(const std::string& address, std::uint16_t port, std::s
 #endif
 }
 
-bool net_send_all(socket_handle socket, std::span<const std::byte> bytes, std::string& error) {
+bool net_send_all(socket_handle socket, std::span<const std::byte> bytes, std::string& error,
+                  const std::atomic<bool>* cancel) {
 #ifdef _WIN32
   std::size_t offset = 0;
   while (offset < bytes.size()) {
     const std::size_t remaining = bytes.size() - offset;
     const int chunk = static_cast<int>((std::min)(remaining, static_cast<std::size_t>(1u << 20)));
     const int sent = ::send(socket, reinterpret_cast<const char*>(bytes.data() + offset), chunk, 0);
+    if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+      if (wait_ready(socket, POLLWRNORM, cancel)) {
+        continue;
+      }
+      error = "the peer does not take the frame";
+      return false;
+    }
     if (sent <= 0) {
       error = socket_error_text("a frame could not be sent");
       return false;
@@ -280,6 +303,7 @@ bool net_send_all(socket_handle socket, std::span<const std::byte> bytes, std::s
   }
   return true;
 #else
+  (void)cancel;
   (void)socket;
   (void)bytes;
   error = kUnsupported;
@@ -287,15 +311,27 @@ bool net_send_all(socket_handle socket, std::span<const std::byte> bytes, std::s
 #endif
 }
 
-int net_receive(socket_handle socket, std::byte* buffer, std::size_t size, std::string& error) {
+int net_receive(socket_handle socket, std::byte* buffer, std::size_t size, std::string& error,
+                const std::atomic<bool>* cancel) {
 #ifdef _WIN32
-  const int received = ::recv(socket, reinterpret_cast<char*>(buffer), static_cast<int>(size), 0);
-  if (received == SOCKET_ERROR) {
-    error = socket_error_text("a frame could not be received");
-    return -1;
+  for (;;) {
+    if (cancelled(cancel)) {
+      error = "the wait for a frame was cancelled";
+      return net_cancelled;
+    }
+    const int received =
+        ::recv(socket, reinterpret_cast<char*>(buffer), static_cast<int>(size), 0);
+    if (received != SOCKET_ERROR) {
+      return received;
+    }
+    if (WSAGetLastError() != WSAEWOULDBLOCK ||
+        (!wait_ready(socket, POLLRDNORM, cancel) && !cancelled(cancel))) {
+      error = socket_error_text("a frame could not be received");
+      return -1;
+    }
   }
-  return received;
 #else
+  (void)cancel;
   (void)socket;
   (void)buffer;
   (void)size;

@@ -68,22 +68,6 @@ std::string raw_exchange(std::uint16_t port, const std::string& bytes) {
 
 #endif
 
-std::uint64_t session_mutations(PortFabricEngine& engine, const PortId& port,
-                                const std::string& publisher, const std::string& boot,
-                                int rounds) {
-  std::uint64_t accepted = 0;
-  for (int round = 0; round < rounds; ++round) {
-    const MutationResult result = pf_test::administer(
-        engine, port,
-        round % 2 == 0 ? AdministrativeOp::Disable : AdministrativeOp::Enable,
-        "session-" + std::to_string(round), publisher, boot);
-    if (result.accepted()) {
-      ++accepted;
-    }
-  }
-  return accepted;
-}
-
 }  // namespace
 
 PF_TEST(transport_availability_is_reported_truthfully) {

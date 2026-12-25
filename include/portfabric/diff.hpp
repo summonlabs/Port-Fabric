@@ -7,39 +7,10 @@
 
 #include "portfabric/configuration.hpp"
 #include "portfabric/export.hpp"
+#include "portfabric/generation.hpp"
 #include "portfabric/record.hpp"
 
 namespace portfabric {
-
-/// Dimension compared by a configuration or record diff.
-///
-/// The enumerator order defines the rendering order of a diff: entries are
-/// always emitted in ascending enumerator order, so two diffs over the same pair
-/// of states render identically regardless of how the states were produced.
-enum class DiffField : std::uint8_t {
-  Lifecycle = 0,
-  Administrative,
-  PortMode,
-  ProtocolFamily,
-  Speed,
-  LaneConfiguration,
-  Mtu,
-  Duplex,
-  Fec,
-  Autoneg,
-  Pause,
-  Breakout,
-  LogicalDerivation,
-  Aggregation,
-  Profile,
-  Role,
-  Ownership,
-  CapabilityBinding,
-  DeviceGeneration,
-  TopologyGeneration,
-  AppliedEvidence,
-  Drift,
-};
 
 PF_EXPORT std::string_view to_string(DiffField field) noexcept;
 PF_EXPORT bool parse_diff_field(std::string_view text, DiffField& out) noexcept;

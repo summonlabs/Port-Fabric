@@ -170,8 +170,10 @@ Outcome ProfileRegistry::define(const PortProfile& profile) {
     return Outcome::failure(OutcomeCode::InvalidProfile, error);
   }
   auto existing = profiles_.find(profile.id);
+  // A container takes this many generations in total; one more would end every later write.
+  const bool full = generation_count_ >= max_profiles;
   if (existing == profiles_.end()) {
-    if (profiles_.size() >= max_profiles) {
+    if (full) {
       return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
                               "the profile registry is at its configured bound");
     }
@@ -197,6 +199,10 @@ Outcome ProfileRegistry::define(const PortProfile& profile) {
   if (profile.generation < latest.generation) {
     return Outcome::failure(OutcomeCode::InvalidProfile,
                             "the profile generation is older than the latest defined generation");
+  }
+  if (full) {
+    return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
+                            "the profile registry is at its configured bound");
   }
   if (generations.size() >= max_profile_generations) {
     return Outcome::failure(OutcomeCode::ResourceBoundExceeded,

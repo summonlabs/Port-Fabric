@@ -1,5 +1,7 @@
 #include "text.hpp"
 
+#include <algorithm>
+
 #include <cstdio>
 
 namespace portfabric::detail {
@@ -104,6 +106,23 @@ std::string single_line(std::string_view text) {
     }
   }
   return out;
+}
+
+std::string bounded_line(std::string_view text, std::size_t max_length) {
+  std::string out;
+  out.reserve((std::min)(text.size(), max_length));
+  for (const char ch : text) {
+    if (out.size() == max_length) {
+      break;
+    }
+    const auto value = static_cast<unsigned char>(ch);
+    out.push_back(value < 0x20u || value == 0x7fu ? ' ' : ch);
+  }
+  // A cut may leave a part of a character behind; text that is not UTF-8 is not kept at all.
+  for (int trailing = 0; trailing < 3 && !out.empty() && !is_valid_utf8(out); ++trailing) {
+    out.pop_back();
+  }
+  return is_valid_utf8(out) ? out : std::string();
 }
 
 std::string bytes_to_hex(const std::byte* data, std::size_t size) {

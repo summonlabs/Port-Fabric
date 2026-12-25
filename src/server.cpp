@@ -1,8 +1,10 @@
 #include "portfabric/server.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -42,7 +44,8 @@ bool read_exact(detail::socket_handle socket, detail::stop_handle stop, std::siz
 }
 
 bool send_frame(detail::socket_handle socket, MessageType type, std::uint64_t sequence,
-                const std::string& payload, std::string& error) {
+                const std::string& payload, std::string& error,
+                const std::atomic<bool>* cancel) {
   Frame frame;
   frame.type = type;
   frame.sequence = sequence;
@@ -56,7 +59,7 @@ bool send_frame(detail::socket_handle socket, MessageType type, std::uint64_t se
   return detail::net_send_all(
       socket, std::span<const std::byte>(reinterpret_cast<const std::byte*>(bytes.data()),
                                          bytes.size()),
-      error);
+      error, cancel);
 }
 
 }  // namespace
@@ -67,6 +70,10 @@ struct CoordinatorServer::Impl {
 
   detail::socket_handle listener = detail::invalid_socket;
   detail::stop_handle stop = nullptr;
+  /// Serializes start() and join(): both create and destroy the threads and handles.
+  std::mutex lifecycle_mutex;
+  /// Keeps the stop handle alive while stop() signals it.
+  std::mutex stop_mutex;
   std::uint16_t bound_port = 0;
 
   std::atomic<bool> running{false};
@@ -145,9 +152,12 @@ struct CoordinatorServer::Impl {
     total_sessions.fetch_add(1);
     register_session(socket);
     bool hello_seen = false;
+    // An answer that cannot be sent ends the session: the peer would wait for it, or take the
+    // next one for it.
+    bool answered = true;
     std::uint64_t sequence = 0;
     std::string error;
-    while (!stop_requested.load()) {
+    while (answered && !stop_requested.load()) {
       std::string header;
       bool stopped = false;
       if (!read_exact(socket, stop, frame_header_size, header, stopped, error)) {
@@ -164,7 +174,8 @@ struct CoordinatorServer::Impl {
         std::string payload;
         Outcome failure = Outcome::failure(OutcomeCode::TransportFailure, header_outcome.message());
         if (encode_outcome(failure, payload).ok()) {
-          (void)send_frame(socket, MessageType::ErrorResponse, ++sequence, payload, error);
+          answered = send_frame(socket, MessageType::ErrorResponse, ++sequence, payload, error,
+                                &stop_requested);
         }
         set_error(header_outcome.message());
         break;
@@ -182,7 +193,8 @@ struct CoordinatorServer::Impl {
                                              "the frame payload integrity check failed");
           std::string encoded;
           if (encode_outcome(failure, encoded).ok()) {
-            (void)send_frame(socket, MessageType::ErrorResponse, ++sequence, encoded, error);
+            answered = send_frame(socket, MessageType::ErrorResponse, ++sequence, encoded, error,
+                                &stop_requested);
           }
           set_error("frame payload integrity check failed");
           break;
@@ -199,7 +211,8 @@ struct CoordinatorServer::Impl {
             if (encode_outcome(Outcome::failure(OutcomeCode::MalformedRequest, decoded.message()),
                                encoded)
                     .ok()) {
-              (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
             }
             break;
           }
@@ -211,7 +224,8 @@ struct CoordinatorServer::Impl {
           ack.detail = outcome.message();
           std::string encoded;
           if (encode_hello_ack(ack, encoded).ok()) {
-            (void)send_frame(socket, MessageType::HelloAck, response_sequence, encoded, error);
+            answered = send_frame(socket, MessageType::HelloAck, response_sequence, encoded, error,
+                                &stop_requested);
           }
           hello_seen = outcome.accepted();
           break;
@@ -224,7 +238,8 @@ struct CoordinatorServer::Impl {
                                                 "the session has not completed its opening handshake"),
                                encoded)
                     .ok()) {
-              (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
             }
             break;
           }
@@ -234,8 +249,9 @@ struct CoordinatorServer::Impl {
                                       : Outcome::failure(OutcomeCode::MalformedRequest,
                                                          decoded.message());
           if (encode_outcome(outcome, encoded).ok()) {
-            (void)send_frame(socket, MessageType::RegisterPublisherAck, response_sequence, encoded,
-                             error);
+            answered = send_frame(socket, MessageType::RegisterPublisherAck, response_sequence, encoded,
+                             error,
+                                &stop_requested);
           }
           break;
         }
@@ -247,7 +263,8 @@ struct CoordinatorServer::Impl {
                                                 "the session has not completed its opening handshake"),
                                encoded)
                     .ok()) {
-              (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
             }
             break;
           }
@@ -256,13 +273,15 @@ struct CoordinatorServer::Impl {
             if (encode_outcome(Outcome::failure(OutcomeCode::MalformedRequest, decoded.message()),
                                encoded)
                     .ok()) {
-              (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
             }
             break;
           }
           const MutationResult result = service->on_mutation(message);
           if (encode_outcome(result.outcome, encoded).ok()) {
-            (void)send_frame(socket, MessageType::MutationAck, response_sequence, encoded, error);
+            answered = send_frame(socket, MessageType::MutationAck, response_sequence, encoded, error,
+                                &stop_requested);
           }
           break;
         }
@@ -274,7 +293,8 @@ struct CoordinatorServer::Impl {
                                                 "the session has not completed its opening handshake"),
                                encoded)
                     .ok()) {
-              (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
             }
             break;
           }
@@ -283,13 +303,15 @@ struct CoordinatorServer::Impl {
             if (encode_outcome(Outcome::failure(OutcomeCode::MalformedRequest, decoded.message()),
                                encoded)
                     .ok()) {
-              (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
             }
             break;
           }
           const QueryResponse response = service->on_query(message);
           if (encode_query_response(response, encoded).ok()) {
-            (void)send_frame(socket, MessageType::QueryAck, response_sequence, encoded, error);
+            answered = send_frame(socket, MessageType::QueryAck, response_sequence, encoded, error,
+                                &stop_requested);
           } else {
             QueryResponse failure = response;
             failure.outcome = Outcome::failure(OutcomeCode::ResourceBoundExceeded,
@@ -298,8 +320,10 @@ struct CoordinatorServer::Impl {
             failure.ports.clear();
             failure.profiles.clear();
             failure.devices.clear();
+            failure.text.clear();
             if (encode_query_response(failure, encoded).ok()) {
-              (void)send_frame(socket, MessageType::QueryAck, response_sequence, encoded, error);
+              answered = send_frame(socket, MessageType::QueryAck, response_sequence, encoded, error,
+                                &stop_requested);
             }
           }
           break;
@@ -307,20 +331,32 @@ struct CoordinatorServer::Impl {
         case MessageType::FencePublisher: {
           FenceMessage message;
           std::string encoded;
+          if (!hello_seen) {
+            if (encode_outcome(Outcome::failure(OutcomeCode::MalformedRequest,
+                                                "the session has not completed its opening handshake"),
+                               encoded)
+                    .ok()) {
+              answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded,
+                                    error, &stop_requested);
+            }
+            break;
+          }
           const Outcome decoded = decode_fence(payload, message);
           const Outcome outcome = decoded.ok()
                                       ? service->on_fence(message)
                                       : Outcome::failure(OutcomeCode::MalformedRequest,
                                                          decoded.message());
           if (encode_outcome(outcome, encoded).ok()) {
-            (void)send_frame(socket, MessageType::FencePublisherAck, response_sequence, encoded,
-                             error);
+            answered = send_frame(socket, MessageType::FencePublisherAck, response_sequence, encoded,
+                             error,
+                                &stop_requested);
           }
           break;
         }
         case MessageType::Heartbeat: {
-          (void)send_frame(socket, MessageType::HeartbeatAck, response_sequence, std::string(),
-                           error);
+          answered = send_frame(socket, MessageType::HeartbeatAck, response_sequence, std::string(),
+                           error,
+                                &stop_requested);
           break;
         }
         case MessageType::Shutdown: {
@@ -332,7 +368,8 @@ struct CoordinatorServer::Impl {
                                               "request"),
                              encoded)
                   .ok()) {
-            (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+            answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
           }
           break;
         }
@@ -350,7 +387,8 @@ struct CoordinatorServer::Impl {
                                               "the peer sent a response message to the coordinator"),
                              encoded)
                   .ok()) {
-            (void)send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error);
+            answered = send_frame(socket, MessageType::ErrorResponse, response_sequence, encoded, error,
+                                &stop_requested);
           }
           set_error("the peer sent a response message to the coordinator");
           unregister_session(socket);
@@ -380,6 +418,8 @@ struct CoordinatorServer::Impl {
         if (!error.empty()) {
           set_error(error);
         }
+        // A failure that lasts must not turn this loop into a busy one.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
         continue;
       }
       {
@@ -396,10 +436,18 @@ struct CoordinatorServer::Impl {
         active_sessions.fetch_add(1);
         Session session;
         session.done = std::make_shared<std::atomic<bool>>(false);
-        session.thread = std::thread([this, socket, done = session.done]() {
-          serve(socket);
-          done->store(true);
-        });
+        try {
+          sessions.reserve(sessions.size() + 1);
+          session.thread = std::thread([this, socket, done = session.done]() {
+            serve(socket);
+            done->store(true);
+          });
+        } catch (const std::system_error&) {
+          detail::net_close(socket);
+          active_sessions.fetch_sub(1);
+          set_error("a session thread could not be started");
+          continue;
+        }
         sessions.push_back(std::move(session));
       }
     }
@@ -433,6 +481,17 @@ Outcome EngineService::on_fence(const FenceMessage& message) {
 }
 
 MutationResult EngineService::on_mutation(const PortMutationMessage& message) {
+  // Whoever binds a port over the network has to say who they are, like for every other mutation.
+  if (message.kind == static_cast<std::uint8_t>(PortMutationKind::BindPort) &&
+      (!message.authority.publisher.valid() || !message.authority.boot.valid())) {
+    MutationResult result;
+    result.outcome = Outcome::failure(OutcomeCode::MalformedRequest,
+                                      "a port binding names no publisher incarnation");
+    result.explanation.accepted = false;
+    result.explanation.outcome = result.outcome.code();
+    result.explanation.add(ExplanationCode::RejectedMalformedRequest, "publisher");
+    return result;
+  }
   return dispatch(engine_, message);
 }
 
@@ -463,6 +522,8 @@ MutationResult EngineService::dispatch(PortFabricEngine& engine,
       request.provenance_source = envelope.provenance_source;
       request.epoch = message.authority.epoch;
       request.attempt = message.authority.attempt;
+      request.publisher = message.authority.publisher;
+      request.boot = message.authority.boot;
       return engine.bind_port(request);
     }
     case PortMutationKind::Configure: {
@@ -726,6 +787,12 @@ CoordinatorServer::CoordinatorServer(const ServerConfig& config, CoordinatorServ
 CoordinatorServer::~CoordinatorServer() { (void)join(); }
 
 Outcome CoordinatorServer::start() {
+  if (impl_->running.load() && !impl_->stop_requested.load()) {
+    return Outcome::current("the server is already running");
+  }
+  // A server that was only stopped still has its threads and handles.
+  (void)join();
+  std::lock_guard<std::mutex> lifecycle(impl_->lifecycle_mutex);
   if (impl_->running.load()) {
     return Outcome::current("the server is already running");
   }
@@ -735,6 +802,9 @@ Outcome CoordinatorServer::start() {
   }
   std::string error;
   impl_->stop = detail::net_create_stop_handle();
+  if (impl_->stop == nullptr) {
+    return Outcome::failure(OutcomeCode::TransportFailure, "the stop event could not be created");
+  }
   impl_->listener = detail::net_listen(impl_->config.address, impl_->config.port, error,
                                        impl_->bound_port);
   if (impl_->listener == detail::invalid_socket) {
@@ -744,17 +814,30 @@ Outcome CoordinatorServer::start() {
   }
   impl_->stop_requested.store(false);
   impl_->running.store(true);
-  impl_->accept_thread = std::thread([this]() { impl_->accept_loop(); });
+  try {
+    impl_->accept_thread = std::thread([this]() { impl_->accept_loop(); });
+  } catch (const std::system_error&) {
+    impl_->running.store(false);
+    detail::net_close(impl_->listener);
+    impl_->listener = detail::invalid_socket;
+    detail::net_destroy_stop_handle(impl_->stop);
+    impl_->stop = nullptr;
+    return Outcome::failure(OutcomeCode::TransportFailure, "the accept thread could not be started");
+  }
   return Outcome::success("the coordinator is listening");
 }
 
 void CoordinatorServer::stop() {
-  impl_->stop_requested.store(true);
-  detail::net_signal_stop(impl_->stop);
+  {
+    std::lock_guard<std::mutex> lock(impl_->stop_mutex);
+    impl_->stop_requested.store(true);
+    detail::net_signal_stop(impl_->stop);
+  }
   impl_->shutdown_sessions();
 }
 
 Outcome CoordinatorServer::join() {
+  std::lock_guard<std::mutex> lifecycle(impl_->lifecycle_mutex);
   if (impl_->listener == detail::invalid_socket && impl_->stop == nullptr) {
     return Outcome::success("the server is not running");
   }
@@ -781,7 +864,8 @@ Outcome CoordinatorServer::join() {
     detail::net_close(impl_->listener);
     impl_->listener = detail::invalid_socket;
   }
-  if (impl_->stop != nullptr) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->stop_mutex);
     detail::net_destroy_stop_handle(impl_->stop);
     impl_->stop = nullptr;
   }

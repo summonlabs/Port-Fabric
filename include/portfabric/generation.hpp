@@ -7,6 +7,39 @@
 
 namespace portfabric {
 
+/// Dimension compared by a configuration or record diff.
+///
+/// Declared ahead of the generation types that some of its enumerators are named after, so that
+/// no enumerator shadows a type.
+///
+/// The enumerator order defines the rendering order of a diff: entries are
+/// always emitted in ascending enumerator order, so two diffs over the same pair
+/// of states render identically regardless of how the states were produced.
+enum class DiffField : std::uint8_t {
+  Lifecycle = 0,
+  Administrative,
+  PortMode,
+  ProtocolFamily,
+  Speed,
+  LaneConfiguration,
+  Mtu,
+  Duplex,
+  Fec,
+  Autoneg,
+  Pause,
+  Breakout,
+  LogicalDerivation,
+  Aggregation,
+  Profile,
+  Role,
+  Ownership,
+  CapabilityBinding,
+  DeviceGeneration,
+  TopologyGeneration,
+  AppliedEvidence,
+  Drift,
+};
+
 /// Monotonically advancing generation counter bounded to one semantic domain.
 ///
 /// Generation zero is the null generation: it means "no generation has been

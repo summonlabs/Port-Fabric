@@ -7,10 +7,6 @@
 namespace portfabric {
 namespace {
 
-void append_optional_speed(std::string& out, const std::optional<PortSpeed>& speed) {
-  out.append(speed.has_value() ? speed->to_string() : std::string("none"));
-}
-
 }  // namespace
 
 std::string_view to_string(ProvenanceKind kind) noexcept {

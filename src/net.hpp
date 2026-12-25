@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -21,7 +22,7 @@ using stop_handle = void*;
 #else
 using socket_handle = int;
 inline constexpr socket_handle invalid_socket = -1;
-using stop_handle = int;
+using stop_handle = void*;
 #endif
 
 /// True when a usable socket runtime exists on this platform.
@@ -45,12 +46,18 @@ socket_handle net_accept(socket_handle listener, stop_handle stop, bool& stopped
 /// Connects to a listening endpoint using a blocking connect.
 socket_handle net_connect(const std::string& address, std::uint16_t port, std::string& error);
 
-/// Sends the whole buffer. Returns false on failure.
-bool net_send_all(socket_handle socket, std::span<const std::byte> bytes, std::string& error);
+/// Returned by net_receive when the caller cancelled the wait.
+inline constexpr int net_cancelled = -2;
 
-/// Receives available bytes. Returns the number of bytes read, 0 when the peer
-/// closed the connection and -1 on failure.
-int net_receive(socket_handle socket, std::byte* buffer, std::size_t size, std::string& error);
+/// Sends the whole buffer. Returns false on failure, or once `cancel` is raised while the peer
+/// takes nothing. A part of the buffer may be gone by then, so the connection has to end.
+bool net_send_all(socket_handle socket, std::span<const std::byte> bytes, std::string& error,
+                  const std::atomic<bool>* cancel = nullptr);
+
+/// Receives available bytes. Returns the number of bytes read, 0 when the peer closed the
+/// connection, net_cancelled once `cancel` is raised and -1 on failure.
+int net_receive(socket_handle socket, std::byte* buffer, std::size_t size, std::string& error,
+                const std::atomic<bool>* cancel = nullptr);
 
 /// Shuts the connection down in both directions. Safe to call repeatedly.
 void net_shutdown(socket_handle socket);

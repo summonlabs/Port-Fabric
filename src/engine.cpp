@@ -235,28 +235,39 @@ void PortFabricEngine::shutdown() { impl_->shutting_down.store(true); }
 // ---------------------------------------------------------------------------
 
 Outcome PortFabricEngine::begin_epoch(CoordinatorEpoch& assigned) {
-  std::lock_guard<std::mutex> lock(impl_->authority_mutex);
-  if (!impl_->epoch.valid()) {
-    return Outcome::failure(OutcomeCode::InternalError, "the coordinator epoch is not established");
-  }
-  if (impl_->epoch.exhaustible()) {
-    return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
-                            "the coordinator epoch can no longer advance");
-  }
-  impl_->epoch = impl_->epoch.next();
-  assigned = impl_->epoch;
-  // Every publisher incarnation registered under an earlier epoch is fenced: a
-  // process that survived the restart must not keep mutation authority.
-  for (auto& [publisher, record] : impl_->publishers) {
-    (void)publisher;
-    if (record.epoch < impl_->epoch) {
-      record.fenced = true;
+  const Outcome outcome = [&]() -> Outcome {
+    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
+    if (!impl_->epoch.valid()) {
+      return Outcome::failure(OutcomeCode::InternalError, "the coordinator epoch is not established");
+    }
+    if (impl_->epoch.exhaustible()) {
+      return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
+                              "the coordinator epoch can no longer advance");
+    }
+    impl_->epoch = impl_->epoch.next();
+    assigned = impl_->epoch;
+    // Every publisher incarnation registered under an earlier epoch is fenced: a
+    // process that survived the restart must not keep mutation authority.
+    for (auto& [publisher, record] : impl_->publishers) {
+      (void)publisher;
+      if (record.epoch < impl_->epoch) {
+        record.fenced = true;
+      }
+    }
+    // Ownership granted under an earlier epoch does not survive the epoch advance.
+    // A restarted coordinator never restores live process authority.
+    impl_->release_ownership_before_epoch(impl_->epoch);
+    return Outcome::success("coordinator epoch advanced");
+  }();
+  if (outcome.accepted()) {
+    // What is already in force may still wait for an earlier write that failed.
+    const Outcome persisted =
+        outcome.advanced() ? impl_->persist_locked_state() : impl_->repair_durability();
+    if (!persisted.ok()) {
+      return persisted;
     }
   }
-  // Ownership granted under an earlier epoch does not survive the epoch advance.
-  // A restarted coordinator never restores live process authority.
-  impl_->release_ownership_before_epoch(impl_->epoch);
-  return Outcome::success("coordinator epoch advanced");
+  return outcome;
 }
 
 Outcome PortFabricEngine::register_publisher(const PublisherId& publisher, const WorkerBootId& boot,
@@ -265,83 +276,91 @@ Outcome PortFabricEngine::register_publisher(const PublisherId& publisher, const
     return Outcome::failure(OutcomeCode::MalformedRequest,
                             "the publisher registration is incomplete");
   }
-  std::lock_guard<std::mutex> lock(impl_->authority_mutex);
-  if (epoch != impl_->epoch) {
-    return Outcome::failure(OutcomeCode::StaleCoordinatorEpoch,
-                            "the publisher registered under a stale coordinator epoch");
-  }
-  const auto existing = impl_->publishers.find(publisher);
-  if (existing != impl_->publishers.end()) {
-    if (existing->second.boot == boot) {
-      if (existing->second.fenced) {
-        return Outcome::failure(OutcomeCode::PublisherFenced,
-                                "the publisher incarnation is fenced");
+  const Outcome outcome = [&]() -> Outcome {
+    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
+    if (epoch != impl_->epoch) {
+      return Outcome::failure(OutcomeCode::StaleCoordinatorEpoch,
+                              "the publisher registered under a stale coordinator epoch");
+    }
+    if (impl_->incarnation_is_fenced(publisher, boot)) {
+      return Outcome::failure(OutcomeCode::PublisherFenced, "the publisher incarnation is fenced");
+    }
+    const auto existing = impl_->publishers.find(publisher);
+    if (existing != impl_->publishers.end()) {
+      if (existing->second.boot == boot) {
+        return Outcome::current("the publisher incarnation is already registered");
       }
-      return Outcome::current("the publisher incarnation is already registered");
-    }
-    if (existing->second.boot != boot && existing->second.epoch == epoch) {
-      // A new incarnation of the same stable identity is a reincarnation: the
-      // previous boot is fenced permanently.
-      existing->second.boot = boot;
-      existing->second.epoch = epoch;
-      existing->second.fenced = false;
+      // A new incarnation of the same stable identity is a reincarnation: the previous boot is
+      // fenced permanently and holds no port any more.
+      impl_->replace_incarnation(existing->second, boot);
       return Outcome::success("publisher reincarnated under a fresh boot identity");
     }
-    if (existing->second.fenced) {
-      existing->second.boot = boot;
-      existing->second.epoch = epoch;
-      existing->second.fenced = false;
-      return Outcome::success("publisher reincarnated under a fresh boot identity");
+    if (impl_->publishers.size() >= max_publishers) {
+      return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
+                              "the publisher table is at its configured bound");
+    }
+    PublisherRecord record;
+    record.publisher = publisher;
+    record.boot = boot;
+    record.epoch = epoch;
+    record.fenced = false;
+    impl_->publishers[publisher] = record;
+    return Outcome::success("publisher registered");
+  }();
+  if (outcome.accepted()) {
+    // What is already in force may still wait for an earlier write that failed.
+    const Outcome persisted =
+        outcome.advanced() ? impl_->persist_locked_state() : impl_->repair_durability();
+    if (!persisted.ok()) {
+      return persisted;
     }
   }
-  if (impl_->publishers.size() >= max_publishers) {
-    return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
-                            "the publisher table is at its configured bound");
-  }
-  PublisherRecord record;
-  record.publisher = publisher;
-  record.boot = boot;
-  record.epoch = epoch;
-  record.fenced = false;
-  impl_->publishers[publisher] = record;
-  return Outcome::success("publisher registered");
+  return outcome;
 }
 
 Outcome PortFabricEngine::fence_publisher(const PublisherId& publisher, const WorkerBootId& boot) {
   if (!publisher.valid()) {
     return Outcome::failure(OutcomeCode::MalformedRequest, "the publisher identity is missing");
   }
-  std::lock_guard<std::mutex> lock(impl_->authority_mutex);
-  const auto existing = impl_->publishers.find(publisher);
-  if (existing == impl_->publishers.end()) {
-    return Outcome::failure(OutcomeCode::UnknownPublisher, "the publisher is not registered");
+  const Outcome outcome = [&]() -> Outcome {
+    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
+    const auto existing = impl_->publishers.find(publisher);
+    if (existing == impl_->publishers.end()) {
+      return Outcome::failure(OutcomeCode::UnknownPublisher, "the publisher is not registered");
+    }
+    if (boot.valid() && existing->second.boot != boot) {
+      return Outcome::failure(OutcomeCode::StaleWorkerBoot,
+                              "the publisher is running a different worker boot");
+    }
+    if (existing->second.fenced) {
+      return Outcome::current("the publisher incarnation is already fenced");
+    }
+    existing->second.fenced = true;
+    // Ownership held by the fenced incarnation is released: mutation authority must
+    // never outlive the process that held it, and a fresh incarnation of the same
+    // agent must be able to claim the port again.
+    impl_->release_ownership_of(existing->second.publisher, existing->second.boot);
+    return Outcome::success("publisher incarnation fenced");
+  }();
+  if (outcome.accepted()) {
+    // What is already in force may still wait for an earlier write that failed.
+    const Outcome persisted =
+        outcome.advanced() ? impl_->persist_locked_state() : impl_->repair_durability();
+    if (!persisted.ok()) {
+      return persisted;
+    }
   }
-  if (boot.valid() && existing->second.boot != boot) {
-    return Outcome::failure(OutcomeCode::StaleWorkerBoot,
-                            "the publisher is running a different worker boot");
-  }
-  if (existing->second.fenced) {
-    return Outcome::current("the publisher incarnation is already fenced");
-  }
-  existing->second.fenced = true;
-  // Ownership held by the fenced incarnation is released: mutation authority must
-  // never outlive the process that held it, and a fresh incarnation of the same
-  // agent must be able to claim the port again.
-  impl_->release_ownership_of(existing->second.publisher, existing->second.boot);
-  return Outcome::success("publisher incarnation fenced");
+  return outcome;
 }
 
 bool PortFabricEngine::is_publisher_fenced(const PublisherId& publisher,
                                            const WorkerBootId& boot) const {
   std::lock_guard<std::mutex> lock(impl_->authority_mutex);
+  if (boot.valid()) {
+    return impl_->incarnation_is_fenced(publisher, boot);
+  }
   const auto existing = impl_->publishers.find(publisher);
-  if (existing == impl_->publishers.end()) {
-    return false;
-  }
-  if (boot.valid() && existing->second.boot != boot) {
-    return false;
-  }
-  return existing->second.fenced;
+  return existing != impl_->publishers.end() && existing->second.fenced;
 }
 
 std::size_t PortFabricEngine::publisher_count() const {
@@ -360,50 +379,76 @@ Outcome PortFabricEngine::register_device(const DeviceId& device, DeviceGenerati
   if (!detail::validate_text(bounded_source, max_name_length, text_error)) {
     return Outcome::failure(OutcomeCode::InvalidText, text_error);
   }
-  std::lock_guard<std::mutex> lock(impl_->authority_mutex);
-  const auto existing = impl_->devices.find(device);
-  if (existing != impl_->devices.end()) {
-    if (generation < existing->second.generation) {
-      return Outcome::failure(OutcomeCode::StaleDeviceGeneration,
-                              "the device generation is older than the recorded generation");
+  const Outcome outcome = [&]() -> Outcome {
+    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
+    const auto existing = impl_->devices.find(device);
+    if (existing != impl_->devices.end()) {
+      if (generation < existing->second.generation) {
+        return Outcome::failure(OutcomeCode::StaleDeviceGeneration,
+                                "the device generation is older than the recorded generation");
+      }
+      if (generation == existing->second.generation) {
+        return Outcome::current("the device generation is already recorded");
+      }
+      if (impl_->devices.size() > impl_->config.device_bound) {
+        return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
+                                "the device table is at its configured bound");
+      }
+      existing->second.generation = generation;
+      existing->second.source = bounded_source;
+      return Outcome::success("device generation advanced");
     }
-    if (generation == existing->second.generation) {
-      return Outcome::current("the device generation is already recorded");
-    }
-    if (impl_->devices.size() > impl_->config.device_bound) {
+    if (impl_->devices.size() >= impl_->config.device_bound) {
       return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
                               "the device table is at its configured bound");
     }
-    existing->second.generation = generation;
-    existing->second.source = bounded_source;
-    return Outcome::success("device generation advanced");
+    DeviceBinding binding;
+    binding.device = device;
+    binding.generation = generation;
+    binding.source = bounded_source;
+    impl_->devices.emplace(device, std::move(binding));
+    return Outcome::success("device generation recorded");
+  }();
+  if (outcome.accepted()) {
+    // What is already in force may still wait for an earlier write that failed.
+    const Outcome persisted =
+        outcome.advanced() ? impl_->persist_locked_state() : impl_->repair_durability();
+    if (!persisted.ok()) {
+      return persisted;
+    }
   }
-  if (impl_->devices.size() >= impl_->config.device_bound) {
-    return Outcome::failure(OutcomeCode::ResourceBoundExceeded,
-                            "the device table is at its configured bound");
-  }
-  DeviceBinding binding;
-  binding.device = device;
-  binding.generation = generation;
-  binding.source = bounded_source;
-  impl_->devices.emplace(device, std::move(binding));
-  return Outcome::success("device generation recorded");
+  return outcome;
 }
 
 Outcome PortFabricEngine::set_topology_generation(TopologyGeneration generation) {
   if (!generation.valid()) {
     return Outcome::failure(OutcomeCode::MalformedRequest, "the topology generation is missing");
   }
-  std::lock_guard<std::mutex> lock(impl_->authority_mutex);
-  if (generation < impl_->topology) {
-    return Outcome::failure(OutcomeCode::StaleTopologyGeneration,
-                            "the topology generation is older than the recorded generation");
+  const Outcome outcome = [&]() -> Outcome {
+    std::lock_guard<std::mutex> lock(impl_->authority_mutex);
+    if (generation < impl_->topology) {
+      return Outcome::failure(OutcomeCode::StaleTopologyGeneration,
+                              "the topology generation is older than the recorded generation");
+    }
+    if (generation == impl_->topology) {
+      return Outcome::current("the topology generation is already recorded");
+    }
+    impl_->topology = generation;
+    // A snapshot carries the topology generation: one that was taken before is not current.
+    std::unique_lock<std::shared_mutex> records_lock(impl_->records_mutex);
+    impl_->generation =
+        impl_->generation.valid() ? impl_->generation.next() : EngineGeneration::from_value(1);
+    return Outcome::success("topology generation advanced");
+  }();
+  if (outcome.accepted()) {
+    // What is already in force may still wait for an earlier write that failed.
+    const Outcome persisted =
+        outcome.advanced() ? impl_->persist_locked_state() : impl_->repair_durability();
+    if (!persisted.ok()) {
+      return persisted;
+    }
   }
-  if (generation == impl_->topology) {
-    return Outcome::current("the topology generation is already recorded");
-  }
-  impl_->topology = generation;
-  return Outcome::success("topology generation advanced");
+  return outcome;
 }
 
 std::optional<DeviceGeneration> PortFabricEngine::device_generation(const DeviceId& device) const {
@@ -431,8 +476,19 @@ std::vector<DeviceBinding> PortFabricEngine::devices() const {
 // ---------------------------------------------------------------------------
 
 Outcome PortFabricEngine::define_profile(const PortProfile& profile) {
-  std::lock_guard<std::mutex> lock(impl_->profiles_mutex);
-  return impl_->profiles.define(profile);
+  const Outcome outcome = [&]() -> Outcome {
+    std::lock_guard<std::mutex> lock(impl_->profiles_mutex);
+    return impl_->profiles.define(profile);
+  }();
+  if (outcome.accepted()) {
+    // What is already in force may still wait for an earlier write that failed.
+    const Outcome persisted =
+        outcome.advanced() ? impl_->persist_locked_state() : impl_->repair_durability();
+    if (!persisted.ok()) {
+      return persisted;
+    }
+  }
+  return outcome;
 }
 
 std::optional<PortProfile> PortFabricEngine::profile(const PortProfileId& id,

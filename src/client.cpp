@@ -1,5 +1,6 @@
 #include "portfabric/client.hpp"
 
+#include <atomic>
 #include <mutex>
 #include <string>
 
@@ -14,13 +15,16 @@ struct FabricClient::Impl {
   std::uint64_t sequence = 0;
   CoordinatorEpoch epoch;
   mutable std::mutex mutex;
+  /// Raised by close() so that a call that still waits gives up.
+  std::atomic<bool> cancel{false};
   std::string last_error;
 };
 
 namespace {
 
 bool send_frame(detail::socket_handle socket, MessageType type, std::uint64_t sequence,
-                const std::string& payload, std::string& error) {
+                const std::string& payload, std::string& error,
+                const std::atomic<bool>* cancel) {
   Frame frame;
   frame.type = type;
   frame.sequence = sequence;
@@ -34,25 +38,26 @@ bool send_frame(detail::socket_handle socket, MessageType type, std::uint64_t se
   return detail::net_send_all(
       socket, std::span<const std::byte>(reinterpret_cast<const std::byte*>(bytes.data()),
                                          bytes.size()),
-      error);
+      error, cancel);
 }
 
-/// Reads one complete frame. Returns false on failure and sets closed when the
-/// peer closed the connection cleanly.
-bool receive_frame(detail::socket_handle socket, MessageType expected, Frame& out, std::string& error,
-                   bool& closed) {
+/// Reads the answer to one request. Returns false on failure. The connection stays usable only
+/// when the coordinator answered this very request with an error; after anything else it is out
+/// of step and would hand a later caller the answer to this one.
+bool receive_frame(detail::socket_handle socket, MessageType expected, std::uint64_t sequence,
+                   Frame& out, std::string& error, bool& usable, const std::atomic<bool>* cancel) {
+  usable = false;
   std::string header(frame_header_size, '\0');
   std::size_t offset = 0;
   while (offset < frame_header_size) {
     const int received = detail::net_receive(
         socket, reinterpret_cast<std::byte*>(header.data() + offset), frame_header_size - offset,
-        error);
+        error, cancel);
     if (received < 0) {
       return false;
     }
     if (received == 0) {
       error = "the coordinator closed the connection";
-      closed = true;
       return false;
     }
     offset += static_cast<std::size_t>(received);
@@ -70,14 +75,13 @@ bool receive_frame(detail::socket_handle socket, MessageType expected, Frame& ou
     while (offset < payload.size()) {
       const int received = detail::net_receive(
           socket, reinterpret_cast<std::byte*>(payload.data() + offset), payload.size() - offset,
-          error);
+          error, cancel);
       if (received < 0) {
         return false;
       }
       if (received == 0) {
         error = "the coordinator closed the connection";
-        closed = true;
-        return false;
+          return false;
       }
       offset += static_cast<std::size_t>(received);
     }
@@ -86,13 +90,18 @@ bool receive_frame(detail::socket_handle socket, MessageType expected, Frame& ou
       return false;
     }
   }
-  if (expected != MessageType::Heartbeat && decoded_header.type == MessageType::ErrorResponse) {
+  if (decoded_header.type == MessageType::ErrorResponse) {
+    usable = decoded_header.sequence == sequence;
     Outcome failure;
     if (decode_outcome(payload, failure).ok()) {
       error = failure.to_string();
       return false;
     }
     error = "the coordinator rejected the request";
+    return false;
+  }
+  if (decoded_header.type != expected || decoded_header.sequence != sequence) {
+    error = "the coordinator answered with a frame that does not belong to the request";
     return false;
   }
   out.type = decoded_header.type;
@@ -120,7 +129,13 @@ CoordinatorEpoch FabricClient::epoch() const {
   return impl_->epoch;
 }
 
-const std::string& FabricClient::last_error() const { return impl_->last_error; }
+const std::string& FabricClient::last_error() const {
+  // The text is copied under the lock: another thread may be about to replace it.
+  thread_local std::string copy;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  copy = impl_->last_error;
+  return copy;
+}
 
 void FabricClient::close_locked() {
   if (impl_->socket != detail::invalid_socket) {
@@ -131,8 +146,10 @@ void FabricClient::close_locked() {
 }
 
 void FabricClient::close() {
+  impl_->cancel.store(true);
   std::lock_guard<std::mutex> lock(impl_->mutex);
   close_locked();
+  impl_->cancel.store(false);
 }
 
 Outcome FabricClient::connect() {
@@ -166,14 +183,16 @@ Outcome FabricClient::connect() {
     return encoded;
   }
   const std::uint64_t sequence = ++impl_->sequence;
-  if (!send_frame(impl_->socket, MessageType::Hello, sequence, payload, error)) {
+  if (!send_frame(impl_->socket, MessageType::Hello, sequence, payload, error,
+                  &impl_->cancel)) {
     close_locked();
     impl_->last_error = error;
     return Outcome::failure(OutcomeCode::TransportFailure, error);
   }
   Frame response;
-  bool closed = false;
-  if (!receive_frame(impl_->socket, MessageType::HelloAck, response, error, closed)) {
+  bool usable = false;
+  if (!receive_frame(impl_->socket, MessageType::HelloAck, sequence, response, error, usable,
+                     &impl_->cancel)) {
     close_locked();
     impl_->last_error = error;
     return Outcome::failure(OutcomeCode::TransportFailure, error);
@@ -211,13 +230,19 @@ Outcome FabricClient::register_publisher() {
   }
   std::string error;
   const std::uint64_t sequence = ++impl_->sequence;
-  if (!send_frame(impl_->socket, MessageType::RegisterPublisher, sequence, payload, error)) {
+  if (!send_frame(impl_->socket, MessageType::RegisterPublisher, sequence, payload, error,
+                  &impl_->cancel)) {
+    close_locked();
     impl_->last_error = error;
     return Outcome::failure(OutcomeCode::TransportFailure, error);
   }
   Frame response;
-  bool closed = false;
-  if (!receive_frame(impl_->socket, MessageType::RegisterPublisherAck, response, error, closed)) {
+  bool usable = false;
+  if (!receive_frame(impl_->socket, MessageType::RegisterPublisherAck, sequence, response, error, usable,
+                     &impl_->cancel)) {
+    if (!usable) {
+      close_locked();
+    }
     impl_->last_error = error;
     return Outcome::failure(OutcomeCode::TransportFailure, error);
   }
@@ -246,7 +271,9 @@ MutationResult FabricClient::mutate(const PortMutationMessage& message) {
   }
   std::string error;
   const std::uint64_t sequence = ++impl_->sequence;
-  if (!send_frame(impl_->socket, MessageType::Mutation, sequence, payload, error)) {
+  if (!send_frame(impl_->socket, MessageType::Mutation, sequence, payload, error,
+                  &impl_->cancel)) {
+    close_locked();
     impl_->last_error = error;
     result.outcome = Outcome::failure(OutcomeCode::TransportFailure, error);
     result.explanation.accepted = false;
@@ -254,8 +281,12 @@ MutationResult FabricClient::mutate(const PortMutationMessage& message) {
     return result;
   }
   Frame response;
-  bool closed = false;
-  if (!receive_frame(impl_->socket, MessageType::MutationAck, response, error, closed)) {
+  bool usable = false;
+  if (!receive_frame(impl_->socket, MessageType::MutationAck, sequence, response, error, usable,
+                     &impl_->cancel)) {
+    if (!usable) {
+      close_locked();
+    }
     impl_->last_error = error;
     result.outcome = Outcome::failure(OutcomeCode::TransportFailure, error);
     result.explanation.accepted = false;
@@ -288,14 +319,20 @@ QueryResponse FabricClient::query(const QueryMessage& message) {
   }
   std::string error;
   const std::uint64_t sequence = ++impl_->sequence;
-  if (!send_frame(impl_->socket, MessageType::Query, sequence, payload, error)) {
+  if (!send_frame(impl_->socket, MessageType::Query, sequence, payload, error,
+                  &impl_->cancel)) {
+    close_locked();
     impl_->last_error = error;
     response.outcome = Outcome::failure(OutcomeCode::TransportFailure, error);
     return response;
   }
   Frame frame;
-  bool closed = false;
-  if (!receive_frame(impl_->socket, MessageType::QueryAck, frame, error, closed)) {
+  bool usable = false;
+  if (!receive_frame(impl_->socket, MessageType::QueryAck, sequence, frame, error, usable,
+                     &impl_->cancel)) {
+    if (!usable) {
+      close_locked();
+    }
     impl_->last_error = error;
     response.outcome = Outcome::failure(OutcomeCode::TransportFailure, error);
     return response;
@@ -323,13 +360,19 @@ Outcome FabricClient::fence_publisher(const PublisherId& publisher, const Worker
   }
   std::string error;
   const std::uint64_t sequence = ++impl_->sequence;
-  if (!send_frame(impl_->socket, MessageType::FencePublisher, sequence, payload, error)) {
+  if (!send_frame(impl_->socket, MessageType::FencePublisher, sequence, payload, error,
+                  &impl_->cancel)) {
+    close_locked();
     impl_->last_error = error;
     return Outcome::failure(OutcomeCode::TransportFailure, error);
   }
   Frame response;
-  bool closed = false;
-  if (!receive_frame(impl_->socket, MessageType::FencePublisherAck, response, error, closed)) {
+  bool usable = false;
+  if (!receive_frame(impl_->socket, MessageType::FencePublisherAck, sequence, response, error, usable,
+                     &impl_->cancel)) {
+    if (!usable) {
+      close_locked();
+    }
     impl_->last_error = error;
     return Outcome::failure(OutcomeCode::TransportFailure, error);
   }

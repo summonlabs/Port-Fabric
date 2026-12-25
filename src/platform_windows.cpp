@@ -14,6 +14,9 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #else
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <thread>
 #endif
 
@@ -227,8 +230,9 @@ std::vector<HostPortEvidence> HostPlatform::enumerate_ports(std::string& error) 
         static_cast<int>(row.AdminStatus) == static_cast<int>(NET_IF_ADMIN_STATUS_UP);
     evidence.operational_up =
         static_cast<int>(row.OperStatus) == static_cast<int>(NET_IF_OPER_STATUS_UP);
-    evidence.speed_bits_per_second = row.TransmitLinkSpeed;
-    evidence.mtu = row.Mtu;
+    evidence.speed_bits_per_second =
+        row.TransmitLinkSpeed <= max_speed_bits_per_second ? row.TransmitLinkSpeed : 0;
+    evidence.mtu = row.Mtu <= max_mtu ? row.Mtu : 0;
     evidence.media_type = media_type_label(row.MediaType);
     ports.push_back(std::move(evidence));
   }
@@ -396,9 +400,10 @@ Outcome write_file_flushed(const std::string& path, std::string_view bytes) {
     return Outcome::failure(OutcomeCode::PersistenceIoFailure, "the file could not be created");
   }
   const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), file);
-  const bool flushed = written == bytes.size() && std::fflush(file) == 0;
-  std::fclose(file);
-  if (!flushed) {
+  const bool flushed =
+      written == bytes.size() && std::fflush(file) == 0 && ::fsync(::fileno(file)) == 0;
+  const bool closed = std::fclose(file) == 0;
+  if (!flushed || !closed) {
     std::remove(path.c_str());
     return Outcome::failure(OutcomeCode::PersistenceIoFailure, "the file could not be written");
   }
@@ -414,8 +419,18 @@ Outcome atomic_replace_file(const std::string& source, const std::string& target
     return check;
   }
 #ifdef _WIN32
-  if (!MoveFileExW(to_wide(source).c_str(), to_wide(target).c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+  // Somebody who only reads the container keeps it open for a moment. That passes.
+  constexpr int kAttempts = 50;
+  for (int attempt = 1; !MoveFileExW(to_wide(source).c_str(), to_wide(target).c_str(),
+                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+       ++attempt) {
+    const DWORD code = GetLastError();
+    if (attempt < kAttempts && (code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED ||
+                                code == ERROR_LOCK_VIOLATION)) {
+      Sleep(10);
+      continue;
+    }
+    SetLastError(code);
     return Outcome::failure(OutcomeCode::PersistenceIoFailure,
                             windows_error_text("the container could not be replaced atomically"));
   }
@@ -426,6 +441,17 @@ Outcome atomic_replace_file(const std::string& source, const std::string& target
   if (error_code) {
     return Outcome::failure(OutcomeCode::PersistenceIoFailure,
                             "the container could not be replaced atomically");
+  }
+  // The new name is durable once its directory is.
+  const std::filesystem::path parent = std::filesystem::path(target).parent_path();
+  const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY);
+  const bool synced = directory >= 0 && ::fsync(directory) == 0;
+  if (directory >= 0) {
+    ::close(directory);
+  }
+  if (!synced) {
+    return Outcome::failure(OutcomeCode::PersistenceIoFailure,
+                            "the directory of the container could not be flushed");
   }
   return Outcome::success("container replaced");
 #endif
